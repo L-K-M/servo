@@ -4409,13 +4409,29 @@ where
 
     #[servo_tracing::instrument(skip_all)]
     fn handle_abort_load_url_msg(&mut self, webview_id: WebViewId, new_pipeline_id: PipelineId) {
-        if self
+        let Some(change) = self
             .webviews
             .get_mut(&webview_id)
             .and_then(|webview| webview.remove_pending_change_for_pipeline(new_pipeline_id))
-            .is_none()
-        {
+        else {
             return;
+        };
+
+        // The navigation ends without a document, so the document that started it stays.
+        let browsing_context = self.browsing_contexts.get(&change.browsing_context_id);
+
+        // A WebDriver command that saw this navigation start must not wait for a load
+        // that never comes.
+        if let Some((sender, id)) = &self.webdriver_load_status_sender &&
+            browsing_context.is_some_and(|context| context.pipeline_id == *id)
+        {
+            let _ = sender.send(WebDriverLoadStatus::NavigationStop);
+        }
+
+        // When the navigation was a frame's, its container must stop delaying the load
+        // event of its document for it.
+        if browsing_context.is_some_and(|context| context.parent_pipeline_id.is_some()) {
+            self.handle_subframe_load_finished(new_pipeline_id, true /* aborted */);
         }
 
         self.close_pipeline(

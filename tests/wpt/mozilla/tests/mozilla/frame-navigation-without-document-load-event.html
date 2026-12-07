@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>A frame navigation that ends without a document does not delay the parent's load event</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/#delaying-load-events-mode">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+const windowLoaded = new Promise(resolve => {
+  window.addEventListener("load", resolve, { once: true });
+});
+
+promise_test(async t => {
+  // Wait, so that a frame that never loads fails this test instead of holding
+  // back the load event of the test page.
+  await windowLoaded;
+  const outer = document.createElement("iframe");
+  outer.srcdoc =
+    `<iframe src="/common/blank.html?pipe=status(204)"></iframe><p id="marker">kept</p>`;
+  const loaded = new Promise(resolve => {
+    outer.addEventListener("load", resolve, { once: true });
+  });
+  document.body.appendChild(outer);
+  t.add_cleanup(() => outer.remove());
+  await loaded;
+  const inner = outer.contentDocument.querySelector("iframe");
+  assert_equals(inner.contentWindow.location.href, "about:blank");
+  assert_equals(outer.contentDocument.readyState, "complete");
+}, "A frame whose src answers 204 does not delay its parent's load event");
+</script>
