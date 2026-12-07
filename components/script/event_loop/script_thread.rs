@@ -3276,6 +3276,66 @@ impl ScriptThread {
         window.set_viewport_details(new_viewport_details);
     }
 
+    /// Abort the navigation that created `pipeline_id` without creating a document, so
+    /// that the navigable keeps its active document.
+    fn abort_navigation(&self, webview_id: WebViewId, pipeline_id: PipelineId) {
+        // No document will be created for this load.
+        self.incomplete_loads
+            .borrow_mut()
+            .retain(|load| load.pipeline_id != pipeline_id);
+
+        // If we have an existing window that is being navigated:
+        if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
+            let window_proxy = window.window_proxy();
+            // https://html.spec.whatwg.org/multipage/
+            // #navigating-across-documents:delaying-load-events-mode-2
+            if window_proxy.parent().is_some() {
+                // The user agent must take this nested browsing context
+                // out of the delaying load events mode
+                // when this navigation algorithm later matures,
+                // or when it terminates (whether due to having run all the steps,
+                // or being canceled, or being aborted), whichever happens first.
+                window_proxy.stop_delaying_load_events_mode();
+            }
+        }
+        self.senders
+            .pipeline_to_constellation_sender
+            .send((
+                webview_id,
+                pipeline_id,
+                ScriptToConstellationMessage::AbortLoadUrl,
+            ))
+            .unwrap();
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#attempt-to-create-a-non-fetch-scheme-document>
+    ///
+    /// A navigation started by content to a URL whose scheme is not a fetch scheme, and
+    /// which nothing in the engine can load, is handed off: no document is created for
+    /// it, so the document that started it stays. Returns whether the navigation was
+    /// aborted. Loads started by the embedder or by WebDriver still get the error page,
+    /// and so does a URL with a fetch scheme whose fetch ended with this error, such as
+    /// a redirect that left HTTP(S).
+    pub(crate) fn abort_script_navigation_to_unsupported_scheme(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+    ) -> bool {
+        let handed_off = self.incomplete_loads.borrow().iter().any(|load| {
+            load.pipeline_id == pipeline_id &&
+                matches!(load.load_data.load_origin, LoadOrigin::Script(_)) &&
+                // <https://fetch.spec.whatwg.org/#fetch-scheme>
+                !matches!(
+                    load.load_data.url.scheme(),
+                    "about" | "blob" | "data" | "file" | "http" | "https"
+                )
+        });
+        if handed_off {
+            self.abort_navigation(webview_id, pipeline_id);
+        }
+        handed_off
+    }
+
     /// We have received notification that the response associated with a load has completed.
     /// Kick off the document and frame tree creation process using the result.
     pub(crate) fn handle_page_headers_available(
@@ -3310,28 +3370,7 @@ impl ScriptThread {
         };
 
         if is_204_205 {
-            // If we have an existing window that is being navigated:
-            if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
-                let window_proxy = window.window_proxy();
-                // https://html.spec.whatwg.org/multipage/
-                // #navigating-across-documents:delaying-load-events-mode-2
-                if window_proxy.parent().is_some() {
-                    // The user agent must take this nested browsing context
-                    // out of the delaying load events mode
-                    // when this navigation algorithm later matures,
-                    // or when it terminates (whether due to having run all the steps,
-                    // or being canceled, or being aborted), whichever happens first.
-                    window_proxy.stop_delaying_load_events_mode();
-                }
-            }
-            self.senders
-                .pipeline_to_constellation_sender
-                .send((
-                    webview_id,
-                    pipeline_id,
-                    ScriptToConstellationMessage::AbortLoadUrl,
-                ))
-                .unwrap();
+            self.abort_navigation(webview_id, pipeline_id);
             return None;
         };
 

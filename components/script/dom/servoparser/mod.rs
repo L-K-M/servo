@@ -1676,6 +1676,14 @@ impl ParserContext {
                     NetworkError::LoadCancelled => {
                         return;
                     },
+                    NetworkError::UnsupportedScheme
+                        if script_thread.abort_script_navigation_to_unsupported_scheme(
+                            self.webview_id,
+                            self.pipeline_id,
+                        ) =>
+                    {
+                        return;
+                    },
                     _ => {
                         let mut meta = Metadata::default(self.url.clone());
                         let mime: Option<Mime> = "text/html".parse().ok();
