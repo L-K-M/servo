@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>A navigation by content to a scheme that nothing can load keeps the document</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/#attempt-to-create-a-non-fetch-scheme-document">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+const windowLoaded = new Promise(resolve => {
+  window.addEventListener("load", resolve, { once: true });
+});
+const UNSUPPORTED = "servo-test-no-handler://open/item?id=";
+
+function frameWithMarker(t) {
+  return new Promise(resolve => {
+    const frame = document.createElement("iframe");
+    frame.srcdoc = "<p id='marker'>kept</p>";
+    frame.addEventListener("load", () => resolve(frame), { once: true });
+    document.body.appendChild(frame);
+    t.add_cleanup(() => frame.remove());
+  });
+}
+
+// Resolves with whether `target` fired a load event within the wait. No event
+// announces a navigation that created no document, so the tests have to wait.
+function loadFiredWithin(t, target) {
+  return new Promise(resolve => {
+    target.addEventListener("load", () => resolve(true), { once: true });
+    t.step_timeout(() => resolve(false), 1000);
+  });
+}
+
+promise_test(async t => {
+  const frame = await frameWithMarker(t);
+  const before = frame.contentDocument;
+  const loaded = loadFiredWithin(t, frame);
+  frame.contentWindow.location.href = UNSUPPORTED + "1";
+  assert_false(await loaded, "no document loads into the frame");
+  assert_equals(frame.contentDocument, before, "the document is not replaced");
+  assert_equals(before.getElementById("marker").textContent, "kept");
+}, "Setting location.href to an unsupported scheme does not replace a frame's document");
+
+promise_test(async t => {
+  const frame = await frameWithMarker(t);
+  const before = frame.contentDocument;
+  const link = before.createElement("a");
+  link.href = UNSUPPORTED + "2";
+  before.body.appendChild(link);
+  const loaded = loadFiredWithin(t, frame);
+  link.click();
+  assert_false(await loaded, "no document loads into the frame");
+  assert_equals(frame.contentDocument, before, "the document is not replaced");
+}, "Following a link to an unsupported scheme does not replace a frame's document");
+
+promise_test(async t => {
+  const frame = await frameWithMarker(t);
+  const before = frame.contentDocument;
+  const loaded = loadFiredWithin(t, frame);
+  frame.contentWindow.location.href = UNSUPPORTED + "3";
+  assert_false(await loaded, "no document loads into the frame");
+
+  const next = new Promise(resolve => {
+    frame.addEventListener("load", resolve, { once: true });
+  });
+  frame.contentWindow.location.href = "/common/blank.html";
+  await next;
+  assert_not_equals(frame.contentDocument, before, "the next navigation commits");
+  assert_true(frame.contentWindow.location.href.endsWith("/common/blank.html"));
+}, "A frame can navigate again after a navigation to an unsupported scheme");
+
+promise_test(async t => {
+  // Wait, so that a frame that never loads fails this test instead of holding
+  // back the load event of the test page.
+  await windowLoaded;
+  const outer = document.createElement("iframe");
+  outer.srcdoc = `<iframe src="${UNSUPPORTED}5"></iframe><p id="marker">kept</p>`;
+  const loaded = new Promise(resolve => {
+    outer.addEventListener("load", resolve, { once: true });
+  });
+  document.body.appendChild(outer);
+  t.add_cleanup(() => outer.remove());
+  await loaded;
+  const inner = outer.contentDocument.querySelector("iframe");
+  assert_equals(inner.contentWindow.location.href, "about:blank");
+}, "A frame whose src has an unsupported scheme does not delay its parent's load event");
+
+promise_test(async t => {
+  const opened = window.open("/common/blank.html");
+  t.add_cleanup(() => opened.close());
+  await new Promise(resolve => {
+    opened.addEventListener("load", resolve, { once: true });
+  });
+  const before = opened.document;
+  before.body.appendChild(before.createElement("p")).id = "marker";
+  opened.location.href = UNSUPPORTED + "4";
+  await new Promise(resolve => t.step_timeout(resolve, 1000));
+  assert_false(opened.closed);
+  assert_equals(opened.document, before, "the document is not replaced");
+  assert_true(opened.location.href.endsWith("/common/blank.html"));
+  assert_not_equals(before.getElementById("marker"), null);
+}, "Setting location.href to an unsupported scheme does not replace a top-level document");
+</script>

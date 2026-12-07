@@ -15002,6 +15002,13 @@
       {}
      ]
     ],
+    "frame-navigation-without-document-load-event.html": [
+     "8cf136d783370249d58197af222bbc902ac9345a",
+     [
+      null,
+      {}
+     ]
+    ],
     "fullscreen-remove-single.html": [
      "5a85570e73902a5821c37e455deedb315c07d5cf",
      [
@@ -15483,6 +15490,13 @@
     ],
     "multiple-redirects.html": [
      "790d2933288b8d8fea4ffb8e9266de5c236d7078",
+     [
+      null,
+      {}
+     ]
+    ],
+    "navigate-unsupported-scheme-keeps-document.html": [
+     "ead848d9dba717642fe0810fac70b3a20c270871",
      [
       null,
       {}
