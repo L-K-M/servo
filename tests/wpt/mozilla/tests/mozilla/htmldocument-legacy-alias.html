@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>window.HTMLDocument is the Document interface object</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/#the-window-object">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+test(() => {
+  assert_equals(window.HTMLDocument, Document);
+  assert_equals(HTMLDocument.prototype, Document.prototype);
+  assert_equals(HTMLDocument.name, "Document");
+}, "HTMLDocument is the Document interface object");
+
+test(() => {
+  const descriptor = Object.getOwnPropertyDescriptor(window, "HTMLDocument");
+  assert_not_equals(descriptor, undefined, "own property of the window");
+  assert_true(descriptor.writable, "writable");
+  assert_true(descriptor.configurable, "configurable");
+  assert_false(descriptor.enumerable, "enumerable");
+}, "HTMLDocument is a writable, configurable, non-enumerable property of the window");
+
+test(() => {
+  assert_true(document instanceof HTMLDocument, "the window's document");
+  assert_true(document.implementation.createHTMLDocument("") instanceof HTMLDocument,
+              "a document from createHTMLDocument()");
+  assert_true(new Document() instanceof HTMLDocument, "a document from new Document()");
+  assert_true(new DOMParser().parseFromString("<root/>", "application/xml") instanceof HTMLDocument,
+              "an XML document from DOMParser");
+}, "Every document is an instance of HTMLDocument");
+
+test(t => {
+  t.add_cleanup(() => { delete HTMLDocument.prototype.addedThroughAlias; });
+  HTMLDocument.prototype.addedThroughAlias = function() { return this; };
+  assert_equals(typeof document.addedThroughAlias, "function");
+  assert_equals(document.addedThroughAlias(), document);
+  const other = document.implementation.createHTMLDocument("");
+  assert_equals(other.addedThroughAlias(), other);
+}, "A method added to HTMLDocument.prototype can be called on documents");
+
+test(() => {
+  assert_equals(document.constructor, HTMLDocument);
+  assert_equals(Object.getPrototypeOf(document), HTMLDocument.prototype);
+  assert_equals(Object.getPrototypeOf(HTMLDocument.prototype), Node.prototype);
+}, "The document's prototype chain goes from HTMLDocument.prototype to Node.prototype");
+</script>
