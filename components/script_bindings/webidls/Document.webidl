@@ -8,7 +8,10 @@
  */
 
 // https://dom.spec.whatwg.org/#interface-document
-[Exposed=Window]
+// https://html.spec.whatwg.org/multipage/#the-window-object: for historical
+// reasons, `window.HTMLDocument` is the Document interface object.
+[Exposed=Window,
+ LegacyWindowAlias=HTMLDocument]
 interface Document : Node {
   [Throws] constructor();
   [SameObject]
