@@ -5,12 +5,11 @@ name: GoodPrompt PR Review
 # 2026). It posts only on this repository's own pull requests and contacts no
 # other project.
 #
-# `pull_request`, not Combray's `pull_request_target`: the workflow then runs
-# from the PR's own branch, so the PR that adds it is reviewed too. Same-repo
-# branches still get the secrets and the write token below; fork PRs get
-# neither, and the job skips them anyway.
+# `pull_request_target` runs the trusted base-branch workflow. This reviewer
+# reads the PR diff through GitHub's API and never executes PR code. The
+# job guard below limits review to same-repo branches.
 on:
-  pull_request:
+  pull_request_target:
     types:
       - opened
       - reopened
