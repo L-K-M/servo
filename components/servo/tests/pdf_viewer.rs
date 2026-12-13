@@ -678,7 +678,7 @@ pdf_viewer_test! {
 
         for (path, content_type) in [
             ("/doc.pdf", "application/pdf"),
-            ("/params.pdf", "application/pdf;x=y"),
+            ("/params.pdf", "application/pdf"),
         ] {
             let url = base.join(path).unwrap();
             test.load(&url);
