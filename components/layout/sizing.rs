@@ -16,10 +16,11 @@ use style::values::computed::{
     LengthPercentage, MaxSize as StyleMaxSize, Percentage, Size as StyleSize,
 };
 
+use crate::containing_block::{ConstraintSpace, IndefiniteContainingBlock};
 use crate::context::LayoutContext;
+use crate::geom::LogicalVec2;
 use crate::layout_box_base::LayoutBoxBase;
 use crate::style_ext::{AspectRatio, Clamp, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle};
-use crate::{ConstraintSpace, IndefiniteContainingBlock, LogicalVec2};
 
 #[derive(PartialEq)]
 pub(crate) enum IntrinsicSizingMode {
@@ -125,6 +126,17 @@ impl From<Au> for ContentSizes {
     }
 }
 
+/// Computes the block size imposed by a preferred aspect ratio given the used
+/// inline size of the box.
+#[inline]
+pub(crate) fn compute_ratio_dependent_block_size(
+    preferred_aspect_ratio: Option<AspectRatio>,
+    inline_size: Au,
+) -> Option<Au> {
+    preferred_aspect_ratio
+        .map(|ratio| ratio.compute_dependent_size(LogicalAxis::Block, inline_size))
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn outer_inline(
     base: &LayoutBoxBase,
@@ -177,6 +189,7 @@ pub(crate) fn outer_inline(
                         block_stretch_size,
                         || block_content_size,
                         is_table,
+                        || None, /* ratio_dependent_block_size */
                     ))
                 } else {
                     content_box_sizes.block.resolve_extrinsic(
@@ -185,23 +198,31 @@ pub(crate) fn outer_inline(
                         block_stretch_size,
                     )
                 };
+            let mut has_quirky_block_size = false;
             if skippable_for_block_percentage_quirk {
-                block_size.replace_if_indefinite_with(containing_block.size.block.into())
+                has_quirky_block_size = !block_size.is_definite();
+                block_size
+                    .replace_if_indefinite_with(containing_block.maybe_quirky_block_size().into())
             }
-            ConstraintSpace::new(block_size, style, aspect_ratio)
+            if has_quirky_block_size {
+                ConstraintSpace::new_quirky(block_size, style, aspect_ratio)
+            } else {
+                ConstraintSpace::new(block_size, style, aspect_ratio)
+            }
         } else {
             // Even if the size doesn't directly depend on block constraints, since this box
             // doesn't establish a containing block, its contents can depend on its block
             // constraints. And thus have a dependency via the intrinsic size.
             depends_on_block_constraints = true;
+            let block_size = containing_block.maybe_quirky_block_size().into();
             // This assumes that there is no preferred aspect ratio, or that there is no
             // block size constraint to be transferred so the ratio is irrelevant.
             // We only get into here for anonymous blocks, for which the assumption holds.
-            ConstraintSpace::new(
-                containing_block.size.block.into(),
-                containing_block.style,
-                None,
-            )
+            if containing_block.has_quirky_block_size() {
+                ConstraintSpace::new_quirky(block_size, containing_block.style, None)
+            } else {
+                ConstraintSpace::new(block_size, containing_block.style, None)
+            }
         };
         get_inline_content_size(&constraint_space)
     });
@@ -685,6 +706,12 @@ impl Sizes {
     }
 
     /// Resolves the three sizes into a single numerical value.
+    ///
+    /// `get_ratio_dependent_block_size` is a callback that returns the block size
+    /// obtained from a preferred aspect ratio and the resolved inline size, if any.
+    /// When it returns `Some`, it is used instead of the content size for intrinsic
+    /// block sizes.
+    #[expect(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn resolve(
         &self,
@@ -694,7 +721,13 @@ impl Sizes {
         stretch_size: Option<Au>,
         get_content_size: impl FnOnce() -> ContentSizes,
         is_table: bool,
+        get_ratio_dependent_block_size: impl FnOnce() -> Option<Au>,
     ) -> Au {
+        let get_content_size = || match get_ratio_dependent_block_size() {
+            // FIXME: This ignores the automatic content-based minimum size.
+            Some(size) if axis == LogicalAxis::Block => ContentSizes::from(size),
+            _ => get_content_size(),
+        };
         if is_table && axis == LogicalAxis::Block {
             // The intrinsic block size of a table already takes sizing properties into account,
             // but it can be a smaller amount if there are collapsed rows.
@@ -795,6 +828,7 @@ struct LazySizeData<'a> {
     get_automatic_minimum_size: fn() -> Au,
     stretch_size: Option<Au>,
     is_table: bool,
+    ratio_dependent_block_size: Option<Au>,
 }
 
 /// Represents a size that can't be fully resolved until the intrinsic size
@@ -813,6 +847,7 @@ impl<'a> LazySize<'a> {
         get_automatic_minimum_size: fn() -> Au,
         stretch_size: Option<Au>,
         is_table: bool,
+        ratio_dependent_block_size: Option<Au>,
     ) -> Self {
         Self {
             result: OnceCell::new(),
@@ -823,6 +858,7 @@ impl<'a> LazySize<'a> {
                 get_automatic_minimum_size,
                 stretch_size,
                 is_table,
+                ratio_dependent_block_size,
             }),
         }
     }
@@ -857,6 +893,7 @@ impl<'a> LazySize<'a> {
                 data.stretch_size,
                 || get_content_size().into(),
                 data.is_table,
+                || data.ratio_dependent_block_size,
             )
         })
     }

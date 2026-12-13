@@ -53,16 +53,19 @@ import kotlinx.coroutines.launch
 @Composable
 fun Servo(
     experimentalModeEnabled: Boolean,
-    softKeyboardVisible: Boolean,
     args: String?,
     initialUrl: String?,
     logStr: String?,
+    onLoadingStateChange: (LoadingState) -> Unit,
+    onTitleChange: (String) -> Unit,
+    onUrlChange: (String) -> Unit,
     client: Servo.Client,
     navigator: ServoNavigator,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var softKeyboardVisible by remember { mutableStateOf(false) }
     val servo = remember {
         Servo(
             args = args,
@@ -73,6 +76,11 @@ fun Servo(
             client = client,
             context = context,
             navigator = navigator,
+            onImeShow = { softKeyboardVisible = true },
+            onImeHide = { softKeyboardVisible = false },
+            onLoadingStateChange = onLoadingStateChange,
+            onTitleChange = onTitleChange,
+            onUrlChange = onUrlChange,
         )
     }
 
@@ -138,7 +146,7 @@ fun Servo(
                     }
 
                     true
-                }
+                },
     ) {
         var paused = false
 
@@ -164,6 +172,11 @@ fun Servo(
             }
         }
     }
+}
+
+enum class LoadingState {
+    Loading,
+    Finished,
 }
 
 @Stable
@@ -258,10 +271,27 @@ internal constructor(
     client: Client,
     context: Context,
     navigator: ServoNavigator,
+    onImeShow: () -> Unit,
+    onImeHide: () -> Unit,
+    onLoadingStateChange: (LoadingState) -> Unit,
+    onTitleChange: (String) -> Unit,
+    onUrlChange: (String) -> Unit,
 ) {
     private val jni = JNIServo()
     internal val glDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
-    private val servoCallbacks = Callbacks(client, jni, scope, glDispatcher, navigator)
+    private val servoCallbacks =
+        Callbacks(
+            client,
+            jni,
+            scope,
+            glDispatcher,
+            navigator,
+            onImeShow,
+            onImeHide,
+            onLoadingStateChange,
+            onTitleChange,
+            onUrlChange,
+        )
 
     init {
         scope.launch(glDispatcher) {
@@ -360,18 +390,6 @@ internal constructor(
 
     interface Client {
         fun onAlert(message: String)
-
-        fun onLoadStarted()
-
-        fun onLoadEnded()
-
-        fun onTitleChanged(title: String)
-
-        fun onUrlChanged(url: String)
-
-        fun onImeShow()
-
-        fun onImeHide()
     }
 
     private class Callbacks(
@@ -380,6 +398,11 @@ internal constructor(
         private val scope: CoroutineScope,
         private val glDispatcher: CoroutineDispatcher,
         private val navigator: ServoNavigator,
+        private val onImeShow: () -> Unit,
+        private val onImeHide: () -> Unit,
+        private val onLoadingStateChange: (LoadingState) -> Unit,
+        private val onTitleChange: (String) -> Unit,
+        private val onUrlChange: (String) -> Unit,
     ) : JNIServo.Callbacks, Client {
         var suspended: Boolean = false
 
@@ -394,27 +417,27 @@ internal constructor(
         }
 
         override fun onImeShow() {
-            scope.launch { client.onImeShow() }
+            scope.launch { onImeShow.invoke() }
         }
 
         override fun onImeHide() {
-            scope.launch { client.onImeHide() }
+            scope.launch { onImeHide.invoke() }
         }
 
         override fun onLoadStarted() {
-            scope.launch { client.onLoadStarted() }
+            scope.launch { onLoadingStateChange(LoadingState.Loading) }
         }
 
         override fun onLoadEnded() {
-            scope.launch { client.onLoadEnded() }
+            scope.launch { onLoadingStateChange(LoadingState.Finished) }
         }
 
         override fun onTitleChanged(title: String) {
-            scope.launch { client.onTitleChanged(title) }
+            scope.launch { onTitleChange(title) }
         }
 
         override fun onUrlChanged(url: String) {
-            scope.launch { client.onUrlChanged(url) }
+            scope.launch { onUrlChange(url) }
         }
 
         override fun onHistoryChanged(canGoBack: Boolean, canGoForward: Boolean) {

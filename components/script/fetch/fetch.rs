@@ -130,6 +130,9 @@ pub(crate) struct FetchRecord {
     #[ignore_malloc_size_of = "closure"]
     #[no_trace]
     termination_steps: Option<TerminationSteps>,
+    /// Whether canceling this fetch when aborting a document should mark
+    /// the document as unsalvageable for the back-forward cache (BFCache).
+    cancelling_invalidates_salvageability: bool,
 }
 
 /// <https://fetch.spec.whatwg.org/#concept-fetch-group>
@@ -166,6 +169,16 @@ impl FetchGroup {
         request: RequestBuilder,
         listener: NetworkListener<Listener>,
         request_object: Option<&Request>,
+    ) {
+        self.fetch_with_options(request, listener, request_object, true);
+    }
+
+    pub(crate) fn fetch_with_options<Listener: FetchResponseListener>(
+        &mut self,
+        request: RequestBuilder,
+        listener: NetworkListener<Listener>,
+        request_object: Option<&Request>,
+        cancelling_invalidates_salvageability: bool,
     ) {
         let context = listener.context.clone();
         // The record is gone by the time the steps run, so they keep the `fetch()` call's
@@ -211,6 +224,7 @@ impl FetchGroup {
                 request: request_object.map(Dom::from_ref),
                 response_processed: false,
                 termination_steps: Some(termination_steps),
+                cancelling_invalidates_salvageability,
             },
         );
         fetch_async(
@@ -306,7 +320,9 @@ impl FetchGroup {
                         TerminatedRequests::Drop => {},
                     }
                 }
-                cancelled_any = true;
+                if fetch_record.cancelling_invalidates_salvageability {
+                    cancelled_any = true;
+                }
                 return false;
             }
             true

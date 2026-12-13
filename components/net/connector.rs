@@ -27,7 +27,7 @@ use log::warn;
 use parking_lot::Mutex;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::{ClientConnection, EchStatus};
-use rustls::crypto::{CryptoProvider, aws_lc_rs};
+use rustls::crypto::CryptoProvider;
 use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use servo_config::pref;
@@ -41,6 +41,11 @@ pub const BUF_SIZE: usize = 32768;
 
 /// ALPN identifier for HTTP/2 (RFC 7540 §3.1).
 pub const ALPN_H2: &str = "h2";
+
+/// The largest HTTP/2 response header list to accept (SETTINGS_MAX_HEADER_LIST_SIZE,
+/// RFC 9113 section 6.5.2). Downstream: 256 KiB, Chromium's limit, where upstream
+/// accepts 64 KiB.
+const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 256 * 1024;
 
 #[derive(Clone)]
 pub struct ServoHttpConnector {
@@ -398,8 +403,15 @@ static CRYPTO_PROVIDER_CACHE: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
         // The embedder should have initialized the default crypto provider before
         // initializing servo, so this should never fail.
         .unwrap_or_else(|| {
-            warn!("Default crypto provider not initialized before first access in connector.");
-            Arc::new(aws_lc_rs::default_provider())
+            #[cfg(feature = "aws-lc-rs")]
+            {
+                warn!("Default crypto provider not initialized before first access in connector.");
+                Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+            }
+            #[cfg(not(feature = "aws-lc-rs"))]
+            {
+                panic!("Default crypto provider not initialized before first access in connector.");
+            }
         })
 });
 
@@ -658,12 +670,6 @@ impl Service<Destination> for ProxyConnector {
 
 pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
 
-/// The largest HTTP/2 response header list to accept (SETTINGS_MAX_HEADER_LIST_SIZE,
-/// RFC 9113 section 6.5.2). hyper's 16 KiB default resets responses whose headers
-/// other browsers load, such as long Content-Security-Policy lists; 256 KiB matches
-/// Chromium's limit. hyper's read buffer already bounds HTTP/1.1 headers higher.
-const HTTP2_MAX_HEADER_LIST_SIZE: u32 = 256 * 1024;
-
 /// Whether a [`ServoClient`] keeps connections open for later requests.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectionReuse {
@@ -685,6 +691,7 @@ pub fn create_http_client(tls_config: TlsConfig, reuse: ConnectionReuse) -> Serv
     let mut builder = Client::builder(TokioExecutor {});
     builder
         .http1_title_case_headers(true)
+        // The default 16 KiB size is insufficient for certain sites like YouTube
         .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
         // This is necessary to allow hyper to perform various background tasks for HTTP/2.
         .timer(TokioTimer::new())

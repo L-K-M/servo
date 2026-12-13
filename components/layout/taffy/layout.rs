@@ -19,23 +19,29 @@ use super::{
     TaffyStyloStyle,
 };
 use crate::cell::ArcRefCell;
+use crate::containing_block::{
+    ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock,
+    IndefiniteContainingBlockSize,
+};
 use crate::context::LayoutContext;
 use crate::dom::WeakLayoutBox;
 use crate::formatting_contexts::{Baselines, IndependentFormattingContext};
 use crate::fragment_tree::{
-    BoxFragment, CollapsedBlockMargins, Fragment, FragmentFlags, SpecificLayoutInfo,
+    BoxFragment, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect, FragmentChildren,
+    FragmentFlags, PhysicalBoxSides, SpecificLayoutInfo,
 };
 use crate::geom::{
-    LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize, PhysicalVec,
+    LogicalRect, LogicalVec2, PhysicalPoint, PhysicalRect, PhysicalSides, PhysicalSize, PhysicalVec,
 };
 use crate::layout_box_base::IndependentFormattingContextLayoutResult;
-use crate::positioned::{AbsolutelyPositionedBox, PositioningContext, PositioningContextLength};
+use crate::positioned::{
+    AbsolutelyPositionedBox, PositioningContext, PositioningContextLength, StaticPositionRect,
+};
 use crate::sizing::{
     ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
-    SizeConstraint,
+    SizeConstraint, compute_ratio_dependent_block_size,
 };
 use crate::style_ext::{Clamp, ContentBoxSizesAndPBM, LayoutStyle};
-use crate::{ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock};
 
 const DUMMY_NODE_ID: taffy::NodeId = taffy::NodeId::new(u64::MAX);
 
@@ -129,7 +135,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
     }
 
     #[expect(unsafe_code)]
-    fn resolve_calc_value(&self, val: *const (), basis: f32) -> f32 {
+    fn resolve_calc_value(&self, val: taffy::CalcHandle, basis: f32) -> f32 {
         // SAFETY:
         // - The calc `val` here is the same pointer we return to Taffy in `convert::length_percentage`
         //   so it is safe to cast the type back to `*const CalcLengthPercentage`
@@ -137,7 +143,7 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
         //   computation methods, so we can be sure that the pointer we have passed it is still valid.
         // - The reference we create here has a lifetime that does not escape this function, so it does
         //   not matter if the pointer is later destroyed.
-        let calc = unsafe { &*(val as *const CalcLengthPercentage) };
+        let calc = unsafe { &*(val.ptr() as *const CalcLengthPercentage) };
         calc.resolve(CSSPixelLength::new(basis)).px()
     }
 
@@ -157,10 +163,10 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 let style = independent_context.style();
 
                 let child_containing_block = IndefiniteContainingBlock {
-                    size: LogicalVec2 {
-                        inline: inputs.parent_size.width.map(Au::from_f32_px),
-                        block: inputs.parent_size.height.map(Au::from_f32_px),
-                    },
+                    size: IndefiniteContainingBlockSize::new(
+                        inputs.parent_size.width.map(Au::from_f32_px), /* inline_size */
+                        inputs.parent_size.height.map(Au::from_f32_px), /* block_size */
+                    ),
                     style: containing_block.style,
                 };
 
@@ -189,16 +195,14 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 // TODO: pass min- and max- size
                 let tentative_block_size = content_box_known_dimensions
                     .height
+                    .filter(|_| inputs.known_dimensions_are_definite.height)
                     .map(Au::from_f32_px)
                     .map_or_else(SizeConstraint::default, SizeConstraint::Definite);
 
                 // Compute inline size
                 let inline_size = content_box_known_dimensions.width.unwrap_or_else(|| {
-                    let constraint_space = ConstraintSpace {
-                        block_size: tentative_block_size,
-                        style,
-                        preferred_aspect_ratio,
-                    };
+                    let constraint_space =
+                        ConstraintSpace::new(tentative_block_size, style, preferred_aspect_ratio);
 
                     // TODO: pass min- and max- size
                     let result = independent_context
@@ -240,6 +244,10 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                         Au::zero,
                         None,
                         independent_context.layout_style().is_table(),
+                        compute_ratio_dependent_block_size(
+                            preferred_aspect_ratio,
+                            Au::from_f32_px(inline_size),
+                        ),
                     ),
                     Some(height) => Au::from_f32_px(height).into(),
                 };
@@ -275,10 +283,10 @@ impl taffy::LayoutPartialTree for TaffyContainerContext<'_> {
                 }
 
                 let content_box_size_override = ContainingBlock {
-                    size: ContainingBlockSize {
-                        inline: Au::from_f32_px(inline_size),
-                        block: tentative_block_size,
-                    },
+                    size: ContainingBlockSize::new(
+                        Au::from_f32_px(inline_size),
+                        tentative_block_size,
+                    ),
                     style,
                 };
 
@@ -396,10 +404,10 @@ impl ComputeInlineContentSizes for TaffyContainer {
         };
 
         let containing_block = &ContainingBlock {
-            size: ContainingBlockSize {
-                inline: Au::zero(),
-                block: SizeConstraint::default(),
-            },
+            size: ContainingBlockSize::new(
+                Au::zero(),                /* inline_size */
+                SizeConstraint::default(), /* block_size */
+            ),
             style,
         };
 
@@ -480,20 +488,18 @@ impl TaffyContainer {
 
         let known_dimensions = taffy::Size {
             width: Some(
-                (content_box_size_override.size.inline + pbm.padding_border_sums.inline)
+                (content_box_size_override.inline_size() + pbm.padding_border_sums.inline)
                     .to_f32_px(),
             ),
             height: content_box_size_override
-                .size
-                .block
-                .to_definite()
+                .block_size()
                 .map(Au::to_f32_px)
                 .maybe_add(pbm.padding_border_sums.block.to_f32_px()),
         };
 
         let taffy_containing_block = taffy::Size {
-            width: Some(containing_block.size.inline.to_f32_px()),
-            height: containing_block.size.block.to_definite().map(Au::to_f32_px),
+            width: Some(containing_block.inline_size().to_f32_px()),
+            height: containing_block.block_size().map(Au::to_f32_px),
         };
 
         let layout_input = taffy::LayoutInput {
@@ -529,10 +535,14 @@ impl TaffyContainer {
             physical_padding.top + physical_border.top,
         );
         let mut out_of_flow_candidates = output.oof_candidates.iter();
+        let container_content_size = LogicalVec2 {
+            inline: content_box_size_override.inline_size(),
+            block: Au::from_f32_px(output.size.height) - pbm.padding_border_sums.block,
+        };
 
         // Convert `taffy::Layout` into Servo `Fragment`s
         // with container_ctx.child_specific_layout_infos will also moved to the corresponding `Fragment`s
-        let fragments: Vec<Fragment> = self
+        let fragments_and_rects = self
             .children
             .iter()
             .map(|child| (**child).borrow_mut())
@@ -542,7 +552,7 @@ impl TaffyContainer {
                     PhysicalSides::new(rect.top, rect.right, rect.bottom, rect.left)
                 }
 
-                fn size_and_pos_to_logical_rect<T: Default>(
+                fn size_and_pos_to_physical_rect<T: Default>(
                     position: taffy::Point<T>,
                     size: taffy::Size<T>,
                 ) -> PhysicalRect<T> {
@@ -562,16 +572,14 @@ impl TaffyContainer {
                 //
                 // For the x/y position we have to correct for the difference between the
                 // content box and the border box for both the parent and the child.
-                let content_size = size_and_pos_to_logical_rect(
+                let content_rect = size_and_pos_to_physical_rect(
                     taffy::Point {
                         x: Au::from_f32_px(
                             layout.location.x + layout.padding.left + layout.border.left,
-                        ) - pbm.padding.inline_start -
-                            pbm.border.inline_start,
+                        ) - content_box_offset.x,
                         y: Au::from_f32_px(
                             layout.location.y + layout.padding.top + layout.border.top,
-                        ) - pbm.padding.block_start -
-                            pbm.border.block_start,
+                        ) - content_box_offset.y,
                     },
                     taffy::Size {
                         width: layout.size.width -
@@ -591,7 +599,7 @@ impl TaffyContainer {
                 let child_specific_layout_info: Option<SpecificLayoutInfo> =
                     std::mem::take(&mut container_ctx.child_specific_layout_infos[child_id]);
 
-                let fragment = match &mut child.taffy_level_box {
+                let fragment_and_rect = match &mut child.taffy_level_box {
                     TaffyItemBoxInner::InFlowBox(independent_box) => {
                         let mut fragment_info = independent_box.base_fragment_info();
                         fragment_info
@@ -601,10 +609,12 @@ impl TaffyContainer {
                             fragment_info,
                             independent_box.style().clone(),
                             std::mem::take(&mut child.child_fragments),
-                            content_size,
-                            padding,
-                            border,
-                            margin,
+                            content_rect,
+                            PhysicalBoxSides {
+                                padding,
+                                border,
+                                margin,
+                            },
                             child_specific_layout_info,
                         )
                         .with_baselines(Baselines {
@@ -621,17 +631,26 @@ impl TaffyContainer {
                             &mut box_fragment,
                         );
 
+                        let logical_content_rect = LogicalRect::from_physical(
+                            content_rect,
+                            container_style.writing_mode,
+                            container_content_size,
+                        );
                         child
                             .positioning_context
-                            .adjust_static_position_of_hoisted_fragments_with_offset(
-                                &box_fragment.content_rect().origin.to_vector(),
+                            .adjust_static_position_of_hoisted_fragments(
+                                &logical_content_rect,
+                                container_style.writing_mode,
                                 PositioningContextLength::zero(),
                             );
                         container_ctx
                             .positioning_context
                             .append(std::mem::take(&mut child.positioning_context));
 
-                        Fragment::Box(box_fragment.into())
+                        FragmentAndLogicalRect::new(
+                            Fragment::Box(box_fragment.into()),
+                            logical_content_rect,
+                        )
                     },
                     TaffyItemBoxInner::OutOfFlowAbsolutelyPositionedBox(abs_pos_box) => {
                         fn resolve_alignment(value: AlignFlags, auto: AlignFlags) -> AlignFlags {
@@ -663,9 +682,18 @@ impl TaffyContainer {
                             })
                             .unwrap_or_default();
 
+                        let static_position_rect = LogicalRect::from_physical(
+                            static_position_rect,
+                            container_style.writing_mode,
+                            container_content_size,
+                        );
+
                         let hoisted_box = AbsolutelyPositionedBox::to_hoisted(
                             abs_pos_box.clone(),
-                            static_position_rect,
+                            StaticPositionRect::new(
+                                static_position_rect,
+                                container_style.writing_mode,
+                            ),
                             LogicalVec2 {
                                 inline: resolve_alignment(
                                     child.style.get_justify_self().0,
@@ -680,7 +708,12 @@ impl TaffyContainer {
                         );
                         let hoisted_fragment = hoisted_box.fragment.clone();
                         container_ctx.positioning_context.push(hoisted_box);
-                        Fragment::AbsoluteOrFixedPositionedPlaceholder(hoisted_fragment)
+                        FragmentAndLogicalRect::new(
+                            Fragment::AbsoluteOrFixedPositionedPlaceholder(hoisted_fragment),
+                            // The fragment is a `Fragment::AbsoluteOrFixedPositionedPlaceholder`
+                            // with no `BaseFragment`, so the rect is unused.
+                            LogicalRect::default(),
+                        )
                     },
                 };
 
@@ -689,16 +722,16 @@ impl TaffyContainer {
                 {
                     independent_formatting_context
                         .base
-                        .set_fragment(fragment.clone());
+                        .set_fragment(fragment_and_rect.fragment.clone());
                 }
-                fragment
+                fragment_and_rect
             })
             .collect();
         debug_assert!(out_of_flow_candidates.next().is_none());
 
         IndependentFormattingContextLayoutResult {
-            fragments,
-            content_block_size: Au::from_f32_px(output.size.height) - pbm.padding_border_sums.block,
+            fragments: FragmentChildren::Logical(fragments_and_rects),
+            content_block_size: container_content_size.block,
             content_inline_size_for_table: None,
             baselines: Baselines {
                 first: output.baselines.first.map(|baseline| {

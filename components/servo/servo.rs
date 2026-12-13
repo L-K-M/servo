@@ -12,7 +12,7 @@ use accesskit::ActionRequest;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 pub use embedder_traits::*;
 use env_logger::Builder as EnvLoggerBuilder;
-use fonts::SystemFontService;
+use fonts::{SystemFontService, SystemFontServiceProxy};
 #[cfg(all(
     feature = "multiprocess",
     not(target_os = "windows"),
@@ -54,7 +54,9 @@ use script::JSEngineSetup;
 use script::ServiceWorkerManager;
 #[cfg(feature = "multiprocess")]
 use servo_background_hang_monitor::HangMonitorRegister;
-use servo_base::generic_channel::{GenericCallback, GenericSender, RoutedReceiver, SendError};
+#[cfg(feature = "bluetooth")]
+use servo_base::generic_channel::GenericSender;
+use servo_base::generic_channel::{GenericCallback, RoutedReceiver, SendError};
 pub use servo_base::id::WebViewId;
 use servo_base::id::{EMBEDDER_PIPELINE_NAMESPACE_ID, PipelineId, PipelineNamespace};
 #[cfg(feature = "bluetooth")]
@@ -646,7 +648,7 @@ impl ServoInner {
                     webview.set_cursor(cursor);
                 }
             },
-            EmbedderMsg::NewFavicon(webview_id, image) => {
+            EmbedderMsg::SetFavicon(webview_id, image) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.set_favicon(image);
                 }
@@ -797,9 +799,18 @@ impl ServoInner {
                     None => self.delegate.borrow().show_console_message(level, message),
                 }
             },
-            EmbedderMsg::ShowEmbedderControl(control_id, position, embedder_control_request) => {
+            EmbedderMsg::ShowEmbedderControl(control_id, rect, embedder_control_request) => {
                 if let Some(webview) = self.get_webview_handle(control_id.webview_id) {
-                    webview.show_embedder_control(control_id, position, embedder_control_request);
+                    let device_rect = self
+                        .paint
+                        .borrow()
+                        .map_pipeline_rect_to_device_rect(control_id.webview_id, rect)
+                        .unwrap_or_default();
+                    webview.show_embedder_control(
+                        control_id,
+                        device_rect.to_i32(),
+                        embedder_control_request,
+                    );
                 }
             },
             EmbedderMsg::HideEmbedderControl(control_id) => {
@@ -1376,13 +1387,10 @@ fn create_constellation(
 
     let privileged_urls = protocols.privileged_urls();
 
-    let system_font_service = Arc::new(
-        SystemFontService::spawn(
-            paint_proxy.cross_process_paint_api.clone(),
-            mem_profiler_chan.clone(),
-        )
-        .to_proxy(),
-    );
+    let system_font_service = SystemFontServiceProxy::new(&SystemFontService::spawn(
+        paint_proxy.cross_process_paint_api.clone(),
+        mem_profiler_chan.clone(),
+    ));
 
     let initial_state = InitialConstellationState {
         paint_proxy,

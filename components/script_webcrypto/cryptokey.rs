@@ -25,6 +25,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object_with_wrap};
 use script_bindings::root::DomRoot;
 use script_bindings::serializable::Serializable;
 use script_bindings::structuredclone::StructuredData;
+use script_bindings::trace::RootedTraceableBox;
 use servo_base::id::{CryptoKeyId, CryptoKeyIndex};
 use servo_constellation_traits::{SerializableCryptoKey, SerializableCryptoKeyHandle};
 use strum::VariantArray;
@@ -35,7 +36,7 @@ use crate::traits::Equivalence;
 
 pub(crate) enum CryptoKeyOrCryptoKeyPair<D: DomTypes> {
     CryptoKey(DomRoot<CryptoKey<D>>),
-    CryptoKeyPair(CryptoKeyPair<D>),
+    CryptoKeyPair(RootedTraceableBox<CryptoKeyPair<D>>),
 }
 
 /// The underlying cryptographic data this key represents.
@@ -44,8 +45,8 @@ pub(crate) enum CryptoKeyOrCryptoKeyPair<D: DomTypes> {
 /// trait, which signifies that the type will call `Zeroize::zeroize` on `Drop` to securely erase
 /// the secret from memory.
 pub(crate) enum Handle {
-    RsaPrivateKey(rsa::RsaPrivateKey),
-    RsaPublicKey(rsa::RsaPublicKey),
+    RsaPrivateKey(rsa::PrivateKey),
+    RsaPublicKey(rsa::PublicKey),
     P256PrivateKey(p256::SecretKey),
     P384PrivateKey(p384::SecretKey),
     P521PrivateKey(p521::SecretKey),
@@ -63,9 +64,9 @@ pub(crate) enum Handle {
     Aes128Key(aes::cipher::common::Key<aes::Aes128>),
     Aes192Key(aes::cipher::common::Key<aes::Aes192>),
     Aes256Key(aes::cipher::common::Key<aes::Aes256>),
+    HmacKey(Zeroizing<Vec<u8>>),
     HkdfSecret(Zeroizing<Vec<u8>>),
     Pbkdf2Password(Zeroizing<Vec<u8>>),
-    Hmac(Zeroizing<Vec<u8>>),
     MlKem512PrivateKey(ml_kem::DecapsulationKey<ml_kem::MlKem512>),
     MlKem768PrivateKey(ml_kem::DecapsulationKey<ml_kem::MlKem768>),
     MlKem1024PrivateKey(ml_kem::DecapsulationKey<ml_kem::MlKem1024>),
@@ -314,15 +315,6 @@ where
     }
 }
 
-impl Handle {
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        match self {
-            Self::Hmac(bytes) => bytes,
-            _ => unreachable!(),
-        }
-    }
-}
-
 impl MallocSizeOf for Handle {
     fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
         match self {
@@ -345,9 +337,9 @@ impl MallocSizeOf for Handle {
             Handle::Aes128Key(key) => key.size_of(ops),
             Handle::Aes192Key(key) => key.size_of(ops),
             Handle::Aes256Key(key) => key.size_of(ops),
+            Handle::HmacKey(key) => key.size_of(ops),
             Handle::HkdfSecret(secret) => secret.size_of(ops),
             Handle::Pbkdf2Password(password) => password.size_of(ops),
-            Handle::Hmac(bytes) => bytes.size_of(ops),
             Handle::MlKem512PrivateKey(private_key) => private_key.size_of(ops),
             Handle::MlKem768PrivateKey(private_key) => private_key.size_of(ops),
             Handle::MlKem1024PrivateKey(private_key) => private_key.size_of(ops),
@@ -441,9 +433,9 @@ impl TryFrom<SerializableCryptoKeyHandle> for Handle {
             SerializableCryptoKeyHandle::Aes256Key(key) => Ok(Handle::Aes256Key(
                 aes::cipher::common::Key::<aes::Aes256>::try_from(key).map_err(|_| ())?,
             )),
-            SerializableCryptoKeyHandle::Hmac(bytes) => Ok(Handle::Hmac(bytes.clone().into())),
-            SerializableCryptoKeyHandle::HkdfSecret(bytes) => {
-                Ok(Handle::HkdfSecret(bytes.clone().into()))
+            SerializableCryptoKeyHandle::HmacKey(key) => Ok(Handle::HmacKey(key.clone().into())),
+            SerializableCryptoKeyHandle::HkdfSecret(secret) => {
+                Ok(Handle::HkdfSecret(secret.clone().into()))
             },
             SerializableCryptoKeyHandle::Pbkdf2Password(password) => {
                 Ok(Handle::Pbkdf2Password(password.clone().into()))
@@ -595,7 +587,7 @@ impl TryFrom<&Handle> for SerializableCryptoKeyHandle {
             Handle::Aes128Key(key) => Ok(SerializableCryptoKeyHandle::Aes128Key(key.to_vec())),
             Handle::Aes192Key(key) => Ok(SerializableCryptoKeyHandle::Aes192Key(key.to_vec())),
             Handle::Aes256Key(key) => Ok(SerializableCryptoKeyHandle::Aes256Key(key.to_vec())),
-            Handle::Hmac(bytes) => Ok(SerializableCryptoKeyHandle::Hmac(bytes.to_vec())),
+            Handle::HmacKey(key) => Ok(SerializableCryptoKeyHandle::HmacKey(key.to_vec())),
             Handle::HkdfSecret(bytes) => {
                 Ok(SerializableCryptoKeyHandle::HkdfSecret(bytes.to_vec()))
             },

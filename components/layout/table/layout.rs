@@ -20,27 +20,31 @@ use style::computed_values::empty_cells::T as EmptyCells;
 use style::computed_values::position::T as Position;
 use style::computed_values::table_layout::T as TableLayoutMode;
 use style::computed_values::visibility::T as Visibility;
+use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::values::computed::{
-    AlignmentBaseline, BaselineShift, BorderStyle, LengthPercentage as ComputedLengthPercentage,
-    Percentage,
+    BorderStyle, LengthPercentage as ComputedLengthPercentage, Percentage,
 };
-use style::values::generics::box_::BaselineShiftKeyword;
 
 use super::{
     ArcRefCell, CollapsedBorder, CollapsedBorderLine, SpecificTableGridInfo, Table, TableCaption,
     TableLayoutStyle, TableSlot, TableSlotCell, TableSlotCoordinates, TableTrack, TableTrackGroup,
 };
+use crate::containing_block::{
+    ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock,
+};
 use crate::context::LayoutContext;
 use crate::dom::WeakLayoutBox;
+use crate::flow::ContentAlignment;
 use crate::formatting_contexts::Baselines;
 use crate::fragment_tree::{
-    BoxFragment, CollapsedBlockMargins, ExtraBackground, Fragment, FragmentFlags,
-    PositioningFragment, SpecificLayoutInfo,
+    BoxFragment, CollapsedBlockMargins, ExtraBackground, Fragment, FragmentAndLogicalRect,
+    FragmentChildren, FragmentFlags, PhysicalBoxSides, PositioningFragment, SpecificLayoutInfo,
+    WithLogicalRect,
 };
 use crate::geom::{
     LogicalRect, LogicalSides, LogicalSides1D, LogicalVec2, PhysicalPoint, PhysicalRect,
-    PhysicalSides, PhysicalVec, ToLogical, ToLogicalWithContainingBlock,
+    PhysicalVec,
 };
 use crate::layout_box_base::IndependentFormattingContextLayoutResult;
 use crate::positioned::{PositioningContext, PositioningContextLength, relative_adjustement};
@@ -52,17 +56,6 @@ use crate::style_ext::{
     BorderStyleColor, Clamp, ComputedValuesExt, LayoutStyle, PaddingBorderMargin,
 };
 use crate::table::WeakTableLevelBox;
-use crate::{
-    ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock, WritingMode,
-};
-
-#[derive(PartialEq)]
-enum CellContentAlignment {
-    Top,
-    Bottom,
-    Middle,
-    Baseline,
-}
 
 /// A result of a final or speculative layout of a single cell in
 /// the table. Note that this is only done for slots that are not
@@ -97,7 +90,7 @@ impl CellLayout {
     fn is_empty_for_empty_cells(&self) -> bool {
         self.layout
             .fragments
-            .iter()
+            .fragments()
             .all(|fragment| matches!(fragment, Fragment::AbsoluteOrFixedPositionedPlaceholder(_)))
     }
 }
@@ -721,7 +714,7 @@ impl<'a> TableLayout<'a> {
     /// Compute CAPMIN: <https://drafts.csswg.org/css-tables/#capmin>
     fn compute_caption_minimum_inline_size(&self, layout_context: &LayoutContext) -> Au {
         let containing_block = IndefiniteContainingBlock {
-            size: LogicalVec2::default(),
+            size: Default::default(),
             style: &self.table.style,
         };
         self.table
@@ -750,7 +743,7 @@ impl<'a> TableLayout<'a> {
         // of the table, by enforcing its min-content size as a minimum.
         // This should be roughly equivalent to what the spec calls "used width of a table".
         // https://drafts.csswg.org/css-tables/#used-width-of-table
-        self.table_width = containing_block_for_children.size.inline;
+        self.table_width = containing_block_for_children.inline_size();
 
         // > The assignable table width is the used width of the table minus the total horizontal
         // > border spacing (if any). This is the width that we will be able to allocate to the
@@ -1120,10 +1113,10 @@ impl<'a> TableLayout<'a> {
 
             let preferred_aspect_ratio = cell.context.preferred_aspect_ratio(&padding_border_sums);
             let containing_block_for_children = ContainingBlock {
-                size: ContainingBlockSize {
-                    inline: total_cell_width,
-                    block: SizeConstraint::default(),
-                },
+                size: ContainingBlockSize::new(
+                    total_cell_width,          /* inline_size */
+                    SizeConstraint::default(), /* block_size */
+                ),
                 style: &cell.context.base.style,
             };
 
@@ -1234,7 +1227,7 @@ impl<'a> TableLayout<'a> {
                         max_row_height.max_assign(outer_block_size);
                     }
 
-                    if cell.content_alignment() == CellContentAlignment::Baseline {
+                    if cell.content_alignment() == ContentAlignment::Baseline {
                         let ascent = layout.ascent();
                         let border_padding_start =
                             layout.border.block_start + layout.padding.block_start;
@@ -1491,7 +1484,10 @@ impl<'a> TableLayout<'a> {
         // space for the entire table wrapper, but here we are using that amount for the table grid.
         // Therefore, if there is a caption, this will cause overflow. Gecko and WebKit have the
         // same problem, but not Blink.
-        let table_height_from_style = containing_block_for_children.size.block.definite_or_min();
+        assert!(!containing_block_for_children.has_quirky_block_size());
+        let table_height_from_style = containing_block_for_children
+            .maybe_quirky_block_size()
+            .definite_or_min();
 
         let block_border_spacing = self.table.total_border_spacing().block;
         let table_height_from_rows = row_sizes.iter().sum::<Au>() + block_border_spacing;
@@ -1523,12 +1519,12 @@ impl<'a> TableLayout<'a> {
         caption: &TableCaption,
         layout_context: &LayoutContext,
         parent_positioning_context: &mut PositioningContext,
-    ) -> BoxFragment {
+    ) -> WithLogicalRect<BoxFragment> {
         let containing_block = &ContainingBlock {
-            size: ContainingBlockSize {
-                inline: self.table_width + self.pbm.padding_border_sums.inline,
-                block: SizeConstraint::default(),
-            },
+            size: ContainingBlockSize::new(
+                self.table_width + self.pbm.padding_border_sums.inline, /* inline_size */
+                SizeConstraint::default(),                              /* block_size */
+            ),
             style: &self.table.style,
         };
 
@@ -1551,7 +1547,8 @@ impl<'a> TableLayout<'a> {
         );
 
         if let Some(mut positioning_context) = positioning_context.take() {
-            positioning_context.layout_collected_children(layout_context, &mut box_fragment);
+            positioning_context
+                .layout_collected_children(layout_context, &mut box_fragment.fragment);
             parent_positioning_context.append(positioning_context);
         }
 
@@ -1575,7 +1572,7 @@ impl<'a> TableLayout<'a> {
         self.pbm = layout_style
             .padding_border_margin_with_writing_mode_and_containing_block_inline_size(
                 table_writing_mode,
-                containing_block_for_table.size.inline,
+                containing_block_for_table.inline_size(),
             );
         self.compute_measures(layout_context, table_writing_mode);
         self.compute_table_width(containing_block_for_children);
@@ -1592,20 +1589,21 @@ impl<'a> TableLayout<'a> {
         //
         // Get the padding, border, and margin of the table using the inline size of the table's containing
         // block but in the writing of the table itself.
-        // TODO: This is broken for orthoganol flows, because the inline size of the parent isn't necessarily
+        // TODO: This is broken for orthogonal flows, because the inline size of the parent isn't necessarily
         // the inline size of the table.
         let containing_block_for_logical_conversion = ContainingBlock {
-            size: ContainingBlockSize {
-                inline: self.table_width,
-                block: containing_block_for_table.size.block,
-            },
+            size: ContainingBlockSize::new(
+                self.table_width,                               /* inline_size */
+                containing_block_for_table.block_size().into(), /* block_size */
+            ),
             style: containing_block_for_children.style,
         };
         let offset_from_wrapper = -self.pbm.padding - self.pbm.border;
         let mut current_block_offset = offset_from_wrapper.block_start;
 
+        let mut table_layout_fragments = Vec::new();
         let mut table_layout = IndependentFormattingContextLayoutResult {
-            fragments: Vec::new(),
+            fragments: Default::default(),
             content_block_size: Zero::zero(),
             content_inline_size_for_table: None,
             baselines: Baselines::default(),
@@ -1641,50 +1639,55 @@ impl<'a> TableLayout<'a> {
 
                 // Take the baseline of the grid fragment, after adjusting it to be in the coordinate system
                 // of the table wrapper.
-                let logical_grid_content_rect = grid_fragment
-                    .content_rect()
-                    .to_logical(&containing_block_for_logical_conversion);
-                let grid_pbm = grid_fragment
-                    .padding_border_margin()
-                    .to_logical(table_writing_mode);
+                let logical_grid_content_rect = LogicalRect::from_physical_deprecated(
+                    grid_fragment.content_rect(),
+                    &containing_block_for_logical_conversion,
+                );
+                let grid_pbm = LogicalSides::from_physical(
+                    &grid_fragment.padding_border_margin(),
+                    table_writing_mode,
+                );
                 table_layout.baselines = grid_fragment.baselines(table_writing_mode).offset(
                     current_block_offset +
                         logical_grid_content_rect.start_corner.block +
                         grid_pbm.block_start,
                 );
 
+                let grid_fragment_rect = LogicalRect {
+                    start_corner: LogicalVec2 {
+                        inline: offset_from_wrapper.inline_start + grid_pbm.inline_start,
+                        block: current_block_offset + grid_pbm.block_start,
+                    },
+                    size: LogicalVec2::from_physical_size(
+                        &grid_fragment.base.rect().size,
+                        table_writing_mode,
+                    ),
+                };
                 grid_fragment.base.set_rect(
-                    LogicalRect {
-                        start_corner: LogicalVec2 {
-                            inline: offset_from_wrapper.inline_start + grid_pbm.inline_start,
-                            block: current_block_offset + grid_pbm.block_start,
-                        },
-                        size: grid_fragment
-                            .base
-                            .rect()
-                            .size
-                            .to_logical(table_writing_mode),
-                    }
-                    .as_physical(Some(&containing_block_for_logical_conversion)),
+                    grid_fragment_rect
+                        .as_physical_deprecated(&containing_block_for_logical_conversion),
                 );
 
-                current_block_offset += grid_fragment
-                    .border_rect()
-                    .size
-                    .to_logical(table_writing_mode)
-                    .block;
+                current_block_offset += LogicalVec2::from_physical_size(
+                    &grid_fragment.border_rect().size,
+                    table_writing_mode,
+                )
+                .block;
                 if logical_grid_content_rect.size.inline < self.table_width {
                     // This can happen when collapsing columns
                     table_layout.content_inline_size_for_table =
                         Some(logical_grid_content_rect.size.inline);
                 }
 
-                let grid_fragment = Fragment::Box(grid_fragment.into());
                 positioning_context.adjust_static_position_of_hoisted_fragments(
-                    &grid_fragment,
+                    &grid_fragment_rect,
+                    containing_block_for_logical_conversion.style.writing_mode,
                     original_positioning_context_length,
                 );
-                table_layout.fragments.push(grid_fragment);
+                table_layout_fragments.push(FragmentAndLogicalRect::new(
+                    Fragment::Box(grid_fragment.into()),
+                    grid_fragment_rect,
+                ));
             } else {
                 let caption_fragments = self.table.captions.iter().filter_map(|caption| {
                     let caption = caption.borrow();
@@ -1693,14 +1696,17 @@ impl<'a> TableLayout<'a> {
                     }
 
                     let original_positioning_context_length = positioning_context.len();
-                    let caption_fragment =
-                        self.layout_caption(&caption, layout_context, positioning_context);
+                    let WithLogicalRect {
+                        fragment: caption_fragment,
+                        logical_rect,
+                    } = self.layout_caption(&caption, layout_context, positioning_context);
 
                     // The caption is not placed yet. Construct a rectangle for it in the adjusted containing block
                     // for the table children and only then convert the result to physical geometry.
-                    let caption_pbm = caption_fragment
-                        .padding_border_margin()
-                        .to_logical(table_writing_mode);
+                    let caption_pbm = LogicalSides::from_physical(
+                        &caption_fragment.padding_border_margin(),
+                        table_writing_mode,
+                    );
 
                     let caption_style = caption_fragment.style().clone();
                     let caption_relative_offset = match caption_style.get_box().position {
@@ -1710,40 +1716,43 @@ impl<'a> TableLayout<'a> {
                         _ => LogicalVec2::zero(),
                     };
 
+                    let logical_caption_rect = LogicalRect {
+                        start_corner: LogicalVec2 {
+                            inline: offset_from_wrapper.inline_start + caption_pbm.inline_start,
+                            block: current_block_offset + caption_pbm.block_start,
+                        } + caption_relative_offset,
+                        size: logical_rect.size,
+                    };
                     caption_fragment.base.set_rect(
-                        LogicalRect {
-                            start_corner: LogicalVec2 {
-                                inline: offset_from_wrapper.inline_start + caption_pbm.inline_start,
-                                block: current_block_offset + caption_pbm.block_start,
-                            } + caption_relative_offset,
-                            size: caption_fragment
-                                .content_rect()
-                                .size
-                                .to_logical(table_writing_mode),
-                        }
-                        .as_physical(Some(&containing_block_for_logical_conversion)),
+                        logical_caption_rect
+                            .as_physical_deprecated(&containing_block_for_logical_conversion),
                     );
 
-                    current_block_offset += caption_fragment
-                        .margin_rect()
-                        .size
-                        .to_logical(table_writing_mode)
-                        .block;
+                    current_block_offset += LogicalVec2::from_physical_size(
+                        &caption_fragment.margin_rect().size,
+                        table_writing_mode,
+                    )
+                    .block;
 
                     let caption_fragment = Fragment::Box(caption_fragment.into());
                     positioning_context.adjust_static_position_of_hoisted_fragments(
-                        &caption_fragment,
+                        &logical_caption_rect,
+                        containing_block_for_logical_conversion.style.writing_mode,
                         original_positioning_context_length,
                     );
 
                     caption.context.base.set_fragment(caption_fragment.clone());
-                    Some(caption_fragment)
+                    Some(FragmentAndLogicalRect::new(
+                        caption_fragment,
+                        logical_caption_rect,
+                    ))
                 });
-                table_layout.fragments.extend(caption_fragments);
+                table_layout_fragments.extend(caption_fragments);
             }
         }
 
         table_layout.content_block_size = current_block_offset + offset_from_wrapper.block_end;
+        table_layout.fragments = FragmentChildren::Logical(table_layout_fragments);
         table_layout
     }
 
@@ -1777,15 +1786,13 @@ impl<'a> TableLayout<'a> {
                     block: self.final_table_height,
                 },
             }
-            .as_physical(Some(containing_block_for_logical_conversion));
+            .as_physical_deprecated(containing_block_for_logical_conversion);
             return BoxFragment::new(
                 self.table.grid_base_fragment_info,
                 self.table.grid_style.clone(),
-                Vec::new(),
+                Default::default(),
                 content_rect,
-                self.pbm.padding.to_physical(table_writing_mode),
-                self.pbm.border.to_physical(table_writing_mode),
-                PhysicalSides::zero(),
+                PhysicalBoxSides::from_pbm(&self.pbm, LogicalSides::zero(), table_writing_mode),
                 self.specific_layout_info_for_grid(),
             );
         }
@@ -1795,6 +1802,7 @@ impl<'a> TableLayout<'a> {
         self.make_fragments_for_columns_and_column_groups(
             &table_and_track_dimensions,
             &mut table_fragments,
+            containing_block_for_logical_conversion,
         );
 
         let mut baselines = Baselines::default();
@@ -1895,15 +1903,13 @@ impl<'a> TableLayout<'a> {
                 block: table_and_track_dimensions.table_rect.max_block_position(),
             },
         }
-        .as_physical(Some(containing_block_for_logical_conversion));
+        .as_physical_deprecated(containing_block_for_logical_conversion);
         BoxFragment::new(
             self.table.grid_base_fragment_info,
             self.table.grid_style.clone(),
-            table_fragments,
+            FragmentChildren::Logical(table_fragments),
             content_rect,
-            self.pbm.padding.to_physical(table_writing_mode),
-            self.pbm.border.to_physical(table_writing_mode),
-            PhysicalSides::zero(),
+            PhysicalBoxSides::from_pbm(&self.pbm, LogicalSides::zero(), table_writing_mode),
             self.specific_layout_info_for_grid(),
         )
         .with_baselines(baselines)
@@ -2021,7 +2027,7 @@ impl<'a> TableLayout<'a> {
         // If this cell has baseline alignment, it can adjust the table's overall baseline.
         let row_block_offset = row_fragment_layout.rect.start_corner.block;
         let row_baseline = self.row_baselines[row_index];
-        if cell.content_alignment() == CellContentAlignment::Baseline && !layout.is_empty() {
+        if cell.content_alignment() == ContentAlignment::Baseline && !layout.is_empty() {
             let baseline = row_block_offset + row_baseline;
             if row_index == 0 {
                 baselines.first = Some(baseline);
@@ -2034,9 +2040,11 @@ impl<'a> TableLayout<'a> {
             cell.colspan,
         );
         row_relative_cell_rect.start_corner -= row_fragment_layout.rect.start_corner;
+        let row_relative_cell_content_rect =
+            row_relative_cell_rect.deflate(&(layout.padding + layout.border));
         let mut fragment = cell.create_fragment(
             layout,
-            row_relative_cell_rect,
+            row_relative_cell_content_rect,
             row_baseline,
             positioning_context,
             &self.table.style,
@@ -2110,38 +2118,44 @@ impl<'a> TableLayout<'a> {
 
         let fragment = Fragment::Box(fragment.into());
         cell.context.base.set_fragment(fragment.clone());
-        row_fragment_layout.fragments.push(fragment);
+        row_fragment_layout
+            .fragments
+            .push(FragmentAndLogicalRect::new(
+                fragment,
+                row_relative_cell_content_rect,
+            ));
     }
 
     fn make_fragments_for_columns_and_column_groups(
         &self,
         dimensions: &TableAndTrackDimensions,
-        fragments: &mut Vec<Fragment>,
+        fragments: &mut Vec<FragmentAndLogicalRect>,
+        containing_block_for_logical_conversion: &ContainingBlock,
     ) {
         for column_group in self.table.column_groups.iter() {
             let column_group = column_group.borrow();
             if !column_group.is_empty() {
+                let rect = dimensions.get_column_group_rect(&column_group);
                 let fragment = Fragment::Positioning(PositioningFragment::new_empty(
                     column_group.base.base_fragment_info,
-                    dimensions
-                        .get_column_group_rect(&column_group)
-                        .as_physical(None),
+                    rect.as_physical_deprecated(containing_block_for_logical_conversion),
                     column_group.base.style.clone(),
                 ));
                 column_group.base.set_fragment(fragment.clone());
-                fragments.push(fragment);
+                fragments.push(FragmentAndLogicalRect::new(fragment, rect));
             }
         }
 
         for (column_index, column) in self.table.columns.iter().enumerate() {
             let column = column.borrow();
+            let rect = dimensions.get_column_rect(column_index);
             let fragment = Fragment::Positioning(PositioningFragment::new_empty(
                 column.base.base_fragment_info,
-                dimensions.get_column_rect(column_index).as_physical(None),
+                rect.as_physical_deprecated(containing_block_for_logical_conversion),
                 column.base.style.clone(),
             ));
             column.base.set_fragment(fragment.clone());
-            fragments.push(fragment);
+            fragments.push(FragmentAndLogicalRect::new(fragment, rect));
         }
     }
 
@@ -2283,7 +2297,7 @@ struct RowFragmentLayout<'a> {
     rect: LogicalRect<Au>,
     containing_block: ContainingBlock<'a>,
     positioning_context: Option<PositioningContext>,
-    fragments: Vec<Fragment>,
+    fragments: Vec<FragmentAndLogicalRect>,
 }
 
 impl<'a> RowFragmentLayout<'a> {
@@ -2295,10 +2309,10 @@ impl<'a> RowFragmentLayout<'a> {
     ) -> Self {
         let rect = dimensions.get_row_rect(index);
         let containing_block = ContainingBlock {
-            size: ContainingBlockSize {
-                inline: rect.size.inline,
-                block: SizeConstraint::Definite(rect.size.block),
-            },
+            size: ContainingBlockSize::new(
+                rect.size.inline,
+                SizeConstraint::Definite(rect.size.block),
+            ),
             style: table_style,
         };
         Self {
@@ -2309,6 +2323,7 @@ impl<'a> RowFragmentLayout<'a> {
             fragments: Vec::new(),
         }
     }
+
     fn finish(
         mut self,
         layout_context: &LayoutContext,
@@ -2316,42 +2331,36 @@ impl<'a> RowFragmentLayout<'a> {
         containing_block_for_logical_conversion: &ContainingBlock,
         containing_block_for_children: &ContainingBlock,
         row_group_fragment_layout: &mut Option<RowGroupFragmentLayout>,
-    ) -> Fragment {
+    ) -> FragmentAndLogicalRect {
         if self.row.base.style.get_box().position == Position::Relative {
             self.rect.start_corner +=
                 relative_adjustement(&self.row.base.style, containing_block_for_children);
         }
 
-        let (inline_size, block_size) = if let Some(row_group_layout) = row_group_fragment_layout {
+        let size = if let Some(row_group_layout) = row_group_fragment_layout {
             self.rect.start_corner -= row_group_layout.rect.start_corner;
-            (
+            ContainingBlockSize::new(
                 row_group_layout.rect.size.inline,
                 SizeConstraint::Definite(row_group_layout.rect.size.block),
             )
         } else {
-            (
-                containing_block_for_logical_conversion.size.inline,
-                containing_block_for_logical_conversion.size.block,
-            )
+            containing_block_for_logical_conversion.size.clone()
         };
 
         let row_group_containing_block = ContainingBlock {
-            size: ContainingBlockSize {
-                inline: inline_size,
-                block: block_size,
-            },
+            size,
             style: containing_block_for_logical_conversion.style,
         };
 
-        let mut row_fragment = BoxFragment::new(
+        let mut row_fragment = BoxFragment::new_with_writing_mode_override(
             self.row.base.base_fragment_info,
             self.row.base.style.clone(),
-            self.fragments,
-            self.rect.as_physical(Some(&row_group_containing_block)),
-            PhysicalSides::zero(), /* padding */
-            PhysicalSides::zero(), /* border */
-            PhysicalSides::zero(), /* margin */
-            None,                  /* specific_layout_info */
+            FragmentChildren::Logical(self.fragments),
+            self.rect
+                .as_physical_deprecated(&row_group_containing_block),
+            PhysicalBoxSides::zero(),
+            None, /* specific_layout_info */
+            containing_block_for_logical_conversion.style.writing_mode,
         );
         row_fragment.set_does_not_paint_background();
 
@@ -2367,7 +2376,7 @@ impl<'a> RowFragmentLayout<'a> {
 
         let fragment = Fragment::Box(row_fragment.into());
         self.row.base.set_fragment(fragment.clone());
-        fragment
+        FragmentAndLogicalRect::new(fragment, self.rect)
     }
 }
 
@@ -2376,7 +2385,7 @@ struct RowGroupFragmentLayout {
     rect: LogicalRect<Au>,
     positioning_context: Option<PositioningContext>,
     index: usize,
-    fragments: Vec<Fragment>,
+    fragments: Vec<FragmentAndLogicalRect>,
 }
 
 impl RowGroupFragmentLayout {
@@ -2407,23 +2416,22 @@ impl RowGroupFragmentLayout {
         table_positioning_context: &mut PositioningContext,
         containing_block_for_logical_conversion: &ContainingBlock,
         containing_block_for_children: &ContainingBlock,
-    ) -> Fragment {
+    ) -> FragmentAndLogicalRect {
         let row_group = self.row_group.borrow();
         if row_group.base.style.get_box().position == Position::Relative {
             self.rect.start_corner +=
                 relative_adjustement(&row_group.base.style, containing_block_for_children);
         }
 
-        let mut row_group_fragment = BoxFragment::new(
+        let mut row_group_fragment = BoxFragment::new_with_writing_mode_override(
             row_group.base.base_fragment_info,
             row_group.base.style.clone(),
-            self.fragments,
+            FragmentChildren::Logical(self.fragments),
             self.rect
-                .as_physical(Some(containing_block_for_logical_conversion)),
-            PhysicalSides::zero(), /* padding */
-            PhysicalSides::zero(), /* border */
-            PhysicalSides::zero(), /* margin */
-            None,                  /* specific_layout_info */
+                .as_physical_deprecated(containing_block_for_logical_conversion),
+            PhysicalBoxSides::zero(),
+            None, /* specific_layout_info */
+            containing_block_for_logical_conversion.style.writing_mode,
         );
         row_group_fragment.set_does_not_paint_background();
 
@@ -2435,7 +2443,7 @@ impl RowGroupFragmentLayout {
 
         let fragment = Fragment::Box(row_group_fragment.into());
         row_group.base.set_fragment(fragment.clone());
-        fragment
+        FragmentAndLogicalRect::new(fragment, self.rect)
     }
 }
 
@@ -2860,26 +2868,17 @@ impl TableLayoutStyle<'_> {
 }
 
 impl TableSlotCell {
-    fn content_alignment(&self) -> CellContentAlignment {
-        // The spec still assumes that `vertical-align` is a longhand, so it's not very clear
-        // if this logic is completely correct, but it seems to match Firefox.
-        // <https://github.com/w3c/csswg-drafts/issues/13458>
-        let style_box = self.context.base.style.get_box();
-        match style_box.baseline_shift {
-            BaselineShift::Keyword(BaselineShiftKeyword::Top) => CellContentAlignment::Top,
-            BaselineShift::Keyword(BaselineShiftKeyword::Bottom) => CellContentAlignment::Bottom,
-            _ => match style_box.alignment_baseline {
-                AlignmentBaseline::Middle => CellContentAlignment::Middle,
-                _ => CellContentAlignment::Baseline,
-            },
-        }
+    #[inline]
+    fn content_alignment(&self) -> ContentAlignment {
+        self.context
+            .content_alignment_for_block_formatting_context()
     }
 
     #[expect(clippy::too_many_arguments)]
     fn create_fragment(
         &self,
         mut layout: CellLayout,
-        cell_rect: LogicalRect<Au>,
+        cell_content_rect: LogicalRect<Au>,
         cell_baseline: Au,
         positioning_context: &mut PositioningContext,
         table_style: &ComputedValues,
@@ -2889,22 +2888,19 @@ impl TableSlotCell {
         // This must be scoped to this function because it conflicts with euclid's Zero.
         use style::Zero as StyleZero;
 
-        let cell_content_rect = cell_rect.deflate(&(layout.padding + layout.border));
+        let cell_style = self.context.style();
         let content_block_size = layout.layout.content_block_size;
-        let free_space = || Au::zero().max(cell_content_rect.size.block - content_block_size);
-        let vertical_align_offset = match self.content_alignment() {
-            CellContentAlignment::Top => Au::zero(),
-            CellContentAlignment::Bottom => free_space(),
-            CellContentAlignment::Middle => free_space().scale_by(0.5),
-            CellContentAlignment::Baseline => {
+        let align_offset = self.content_alignment().resolve_offset(
+            || cell_content_rect.size.block - content_block_size,
+            || {
                 cell_baseline -
                     (layout.padding.block_start + layout.border.block_start) -
                     layout.ascent()
             },
-        };
+        );
 
         let mut base_fragment_info = self.context.base.base_fragment_info;
-        if self.context.base.style.get_inherited_table().empty_cells == EmptyCells::Hide &&
+        if cell_style.get_inherited_table().empty_cells == EmptyCells::Hide &&
             table_style.get_inherited_table().border_collapse != BorderCollapse::Collapse &&
             layout.is_empty_for_empty_cells()
         {
@@ -2916,14 +2912,20 @@ impl TableSlotCell {
         }
 
         // Create an `AnonymousFragment` to move the cell contents to the cell baseline.
-        let mut vertical_align_fragment_rect = cell_content_rect;
-        vertical_align_fragment_rect.start_corner = LogicalVec2 {
+        let mut align_fragment_rect = cell_content_rect;
+        align_fragment_rect.start_corner = LogicalVec2 {
             inline: Au::zero(),
-            block: vertical_align_offset,
+            block: align_offset,
         };
-        let vertical_align_fragment = PositioningFragment::new_anonymous(
-            self.context.base.style.clone(),
-            vertical_align_fragment_rect.as_physical(None),
+        let align_fragment = PositioningFragment::new_anonymous(
+            cell_style.clone(),
+            align_fragment_rect.as_physical_deprecated(&ContainingBlock {
+                size: ContainingBlockSize::new(
+                    cell_content_rect.size.inline,
+                    SizeConstraint::Definite(cell_content_rect.size.block),
+                ),
+                style: cell_style,
+            }),
             layout.layout.fragments,
             false, /* is_line_box */
         );
@@ -2935,11 +2937,11 @@ impl TableSlotCell {
         // TODO(mrobinson): This is correct for absolutes that are direct children of the table
         // cell, but wrong for absolute fragments that are more deeply nested in the hierarchy of
         // fragments.
-        let physical_cell_rect = cell_content_rect.as_physical(Some(containing_block));
         layout
             .positioning_context
-            .adjust_static_position_of_hoisted_fragments_with_offset(
-                &physical_cell_rect.origin.to_vector(),
+            .adjust_static_position_of_hoisted_fragments(
+                &cell_content_rect,
+                containing_block.style.writing_mode,
                 PositioningContextLength::zero(),
             );
         positioning_context.append(layout.positioning_context);
@@ -2950,12 +2952,18 @@ impl TableSlotCell {
 
         BoxFragment::new(
             base_fragment_info,
-            self.context.base.style.clone(),
-            vec![Fragment::Positioning(vertical_align_fragment)],
-            physical_cell_rect,
-            layout.padding.to_physical(table_style.writing_mode),
-            layout.border.to_physical(table_style.writing_mode),
-            PhysicalSides::zero(), /* margin */
+            cell_style.clone(),
+            FragmentChildren::Logical(vec![FragmentAndLogicalRect::new(
+                Fragment::Positioning(align_fragment),
+                align_fragment_rect,
+            )]),
+            cell_content_rect.as_physical_deprecated(containing_block),
+            PhysicalBoxSides::from_logical(
+                layout.padding,
+                layout.border,
+                LogicalSides::zero(),
+                table_style.writing_mode,
+            ),
             specific_layout_info,
         )
         .with_baselines(layout.layout.baselines)

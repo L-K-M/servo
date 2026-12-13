@@ -13,13 +13,17 @@ use style::logical_geometry::LogicalAxis;
 use style::properties::ComputedValues;
 use style::selector_parser::PseudoElement;
 
+use crate::containing_block::{
+    ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock,
+};
 use crate::context::LayoutContext;
 use crate::dom::{LayoutBox, NodeExt, WeakLayoutBox};
 use crate::dom_traversal::{Contents, NodeAndStyleInfo, NonReplacedContents};
 use crate::flexbox::FlexContainer;
-use crate::flow::BlockFormattingContext;
 use crate::flow::inline::InlineFormattingContext;
+use crate::flow::{BlockFormattingContext, ContentAlignment};
 use crate::fragment_tree::{BaseFragmentInfo, FragmentFlags};
+use crate::geom::LogicalVec2;
 use crate::layout_box_base::{IndependentFormattingContextLayoutResult, LayoutBoxBase};
 use crate::positioned::{LayoutRootLayoutInputs, PositioningContext};
 use crate::replaced::ReplacedContents;
@@ -27,20 +31,19 @@ use crate::sizing::{
     self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
     SizeConstraint,
 };
-use crate::style_ext::{AspectRatio, Display, DisplayInside, LayoutStyle};
+use crate::style_ext::{AspectRatio, ComputedValuesExt, Display, DisplayInside, LayoutStyle};
 use crate::table::Table;
 use crate::taffy::TaffyContainer;
-use crate::{
-    ArcRefCell, ConstraintSpace, ContainingBlock, ContainingBlockSize, IndefiniteContainingBlock,
-    LogicalVec2, PropagatedBoxTreeData,
-};
+use crate::{ArcRefCell, PropagatedBoxTreeData};
 
 /// <https://drafts.csswg.org/css-display/#independent-formatting-context>
 #[derive(Debug, MallocSizeOf)]
 pub(crate) struct IndependentFormattingContext {
     pub base: LayoutBoxBase,
-    // Private so that code outside of this module cannot match variants.
-    // It should go through methods instead.
+    // Private so that code outside of this module cannot match variants; it should go
+    // through methods instead. This reduces accidental layout-mode-specific behavior,
+    // and avoids the risk of accidentally calling `layout()` on the inner contents,
+    // which would bypass caching and be bad for performance.
     contents: IndependentFormattingContextContents,
     /// Data that was originally propagated down to this [`IndependentFormattingContext`]
     /// during creation. This is used during incremental layout.
@@ -86,10 +89,20 @@ impl IndependentFormattingContextContents {
 
 /// The baselines of a layout or a [`crate::fragment_tree::BoxFragment`]. Some layout
 /// uses the first and some layout uses the last.
-#[derive(Clone, Copy, Debug, Default, MallocSizeOf)]
+#[derive(Clone, Copy, Default, MallocSizeOf)]
 pub(crate) struct Baselines {
     pub first: Option<Au>,
     pub last: Option<Au>,
+}
+
+impl std::fmt::Debug for Baselines {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let as_string =
+            |value: Option<Au>| value.map_or_else(|| "-".into(), |value| format!("{value:?}"));
+        let first = as_string(self.first);
+        let last = as_string(self.last);
+        write!(f, "{first}/{last}")
+    }
 }
 
 impl Baselines {
@@ -215,6 +228,7 @@ impl IndependentFormattingContext {
                     non_replaced_contents,
                     propagated_data,
                     is_list_item,
+                    false, /* is_table_cell */
                 ))
             },
             DisplayInside::Grid => {
@@ -271,6 +285,7 @@ impl IndependentFormattingContext {
                 NonReplacedContents::OfElement,
                 propagated_data,
                 false, /* is_list_item */
+                false, /* is_table_cell */
             ));
 
         let box_slot = widget_info.node.box_slot();
@@ -471,25 +486,24 @@ impl IndependentFormattingContext {
                 // Widget should know the size of the replaced contents.
                 let resolved_block_size =
                     lazy_block_size.resolve(|| replaced_layout.content_block_size);
-                let widget_cb = ContainingBlock {
-                    size: ContainingBlockSize {
-                        inline: containing_block_for_children.size.inline,
-                        block: SizeConstraint::Definite(resolved_block_size),
-                    },
+                let widget_containing_block = ContainingBlock {
+                    size: ContainingBlockSize::new(
+                        containing_block_for_children.inline_size(),
+                        SizeConstraint::Definite(resolved_block_size),
+                    ),
                     style: &self.base.style,
                 };
                 if let Some(widget) = widget {
-                    let mut widget_layout = widget.borrow().layout(
+                    let widget_layout = widget.borrow().layout(
                         layout_context,
                         positioning_context,
-                        &widget_cb,
-                        &widget_cb,
+                        &widget_containing_block,
+                        &widget_containing_block,
                         None,
                         &LazySize::intrinsic(),
                     );
-                    replaced_layout
-                        .fragments
-                        .append(&mut widget_layout.fragments);
+
+                    replaced_layout.fragments.append(widget_layout.fragments);
                 }
                 replaced_layout
             },
@@ -603,10 +617,10 @@ impl IndependentFormattingContext {
             layout_context,
             positioning_context,
             &ContainingBlock {
-                size: ContainingBlockSize {
-                    inline: inline_size,
-                    block: SizeConstraint::default(),
-                },
+                size: ContainingBlockSize::new(
+                    inline_size,
+                    SizeConstraint::default(), /* block_size */
+                ),
                 style: self.style(),
             },
             containing_block,
@@ -638,8 +652,18 @@ impl IndependentFormattingContext {
             IndependentFormattingContextContents::Replaced(replaced, _) => {
                 replaced.preferred_aspect_ratio(self.style(), padding_border_sums)
             },
-            // TODO: support preferred aspect ratios on non-replaced boxes.
-            _ => None,
+            // `aspect-ratio` doesn't apply to internal table boxes.
+            // Note: Widgets ignore `display`, so check whether this actually is a
+            // table cell in layout instead of checking the computed `display`.
+            IndependentFormattingContextContents::Flow(bfc) if bfc.is_table_cell => None,
+            // Aspect ratio on tables is underspecified.
+            // https://github.com/w3c/csswg-drafts/issues/11419
+            IndependentFormattingContextContents::Table(_) => None,
+            IndependentFormattingContextContents::Flow(_) |
+            IndependentFormattingContextContents::Flex(_) |
+            IndependentFormattingContextContents::Grid(_) => self
+                .style()
+                .preferred_aspect_ratio_for_non_replaced(padding_border_sums),
         }
     }
 
@@ -688,6 +712,15 @@ impl IndependentFormattingContext {
             _ => None,
         }
     }
+
+    pub(crate) fn content_alignment_for_block_formatting_context(&self) -> ContentAlignment {
+        match &self.contents {
+            IndependentFormattingContextContents::Flow(block_formatting_context) => {
+                block_formatting_context.content_alignment(&self.base)
+            },
+            _ => panic!("Not a block formattign context"),
+        }
+    }
 }
 
 impl ComputeInlineContentSizes for IndependentFormattingContextContents {
@@ -700,9 +733,9 @@ impl ComputeInlineContentSizes for IndependentFormattingContextContents {
             Self::Replaced(inner, _) => {
                 inner.compute_inline_content_sizes(layout_context, constraint_space)
             },
-            Self::Flow(inner) => inner
-                .contents
-                .compute_inline_content_sizes(layout_context, constraint_space),
+            Self::Flow(inner) => {
+                inner.compute_inline_content_sizes(layout_context, constraint_space)
+            },
             Self::Flex(inner) => {
                 inner.compute_inline_content_sizes(layout_context, constraint_space)
             },

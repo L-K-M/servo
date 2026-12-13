@@ -17,7 +17,7 @@
 //! "backward" and "forward".
 
 use cssparser::match_ignore_ascii_case;
-use js::context::{JSContext, NoGC};
+use js::context::JSContext;
 use servo_base::text::Utf16CodeUnits;
 use servo_base::{Rope, RopeIndex, RopeMovement};
 use style::values::specified::box_::DisplayOutside;
@@ -125,7 +125,7 @@ impl Selection {
                 .map(|(node, offset, x, upstream)| (node, offset, Some(x), upstream))
         } else {
             moved_position(
-                cx.no_gc(),
+                cx,
                 &focus_node,
                 focus_offset,
                 direction,
@@ -247,7 +247,7 @@ pub(super) fn modify(
 
 /// Where the focus at (`node`, `offset`) moves to, or `None` if it cannot move.
 fn moved_position(
-    no_gc: &NoGC,
+    cx: &mut JSContext,
     node: &Node,
     offset: u32,
     direction: Direction,
@@ -260,7 +260,7 @@ fn moved_position(
         editing_host.unwrap_or_else(|| node.GetRootNode(&GetRootNodeOptions { composed: false }));
 
     if matches!(granularity, Granularity::DocumentBoundary) {
-        return document_boundary_position(no_gc, &scope, direction, in_editing_host);
+        return document_boundary_position(cx, &scope, direction, in_editing_host);
     }
 
     if let Some(text) = node.downcast::<Text>()
@@ -269,7 +269,7 @@ fn moved_position(
         return Some((DomRoot::from_ref(node), moved));
     }
 
-    let origin_block = node.block_node_of();
+    let origin_block = node.block_node_of(cx);
     // The position beside the first line break crossed, where the move ends unless text in
     // the same block follows.
     let mut beside_line_break: Option<(Option<DomRoot<Node>>, (DomRoot<Node>, u32))> = None;
@@ -280,16 +280,16 @@ fn moved_position(
         // An image, a form control or, inside an editing host, content that is not editable
         // counts as one character: the focus stops beside it, never inside.
         if let Some(unit) = atomic_unit(&candidate, &scope, in_editing_host) {
-            if !atomic_is_visible(&unit, no_gc) {
+            if !atomic_is_visible(&unit, cx) {
                 continue;
             }
             // The line a unit sits on: a block unit, such as a non-editable `<div>`, sits on
             // a line of its parent's block.
-            let unit_block = if unit.is_block_node() {
+            let unit_block = if unit.is_block_node(cx) {
                 unit.GetParentNode()
-                    .and_then(|parent| parent.block_node_of())
+                    .and_then(|parent| parent.block_node_of(cx))
             } else {
-                unit.block_node_of()
+                unit.block_node_of(cx)
             };
             let crossed_line = match &beside_line_break {
                 Some((line_break_block, position)) => {
@@ -316,7 +316,7 @@ fn moved_position(
             return position_beside(&unit, direction);
         }
         if candidate.is::<HTMLBRElement>() {
-            if !breaks_a_line(&candidate, no_gc) {
+            if !breaks_a_line(&candidate, cx) {
                 continue;
             }
             let parent = candidate.GetParentNode()?;
@@ -325,7 +325,7 @@ fn moved_position(
                 // A second line break: stop on the line between the two.
                 return Some(position);
             }
-            if candidate.block_node_of() != origin_block {
+            if candidate.block_node_of(cx) != origin_block {
                 // Entering another block, which starts or ends with this line break.
                 return Some((parent, index));
             }
@@ -333,7 +333,7 @@ fn moved_position(
                 Direction::Backward => (parent, index),
                 Direction::Forward => (parent, index + 1),
             };
-            beside_line_break = Some((candidate.block_node_of(), position));
+            beside_line_break = Some((candidate.block_node_of(cx), position));
             continue;
         }
 
@@ -341,7 +341,7 @@ fn moved_position(
             continue;
         };
         let length = text.upcast::<CharacterData>().Length();
-        if length == 0 || !candidate.is_visible(no_gc) {
+        if length == 0 || !candidate.is_visible(cx) {
             continue;
         }
         let near_edge = match direction {
@@ -349,12 +349,12 @@ fn moved_position(
             Direction::Forward => 0,
         };
         if let Some((line_break_block, position)) = beside_line_break {
-            if candidate.block_node_of() != line_break_block {
+            if candidate.block_node_of(cx) != line_break_block {
                 return Some(position);
             }
             return Some((candidate, near_edge));
         }
-        if candidate.block_node_of() != origin_block {
+        if candidate.block_node_of(cx) != origin_block {
             // Moving into another block counts as one character, like a line break.
             return Some((candidate, near_edge));
         }
@@ -369,35 +369,35 @@ fn moved_position(
 
 /// Resolve the host's edges to visible, editable positions without entering atomic units.
 fn document_boundary_position(
-    no_gc: &NoGC,
+    cx: &mut JSContext,
     scope: &Node,
     direction: Direction,
     in_editing_host: bool,
 ) -> Option<(DomRoot<Node>, u32)> {
     match direction {
-        Direction::Backward => first_caret_position_from(no_gc, scope, 0, scope, in_editing_host),
+        Direction::Backward => first_caret_position_from(cx, scope, 0, scope, in_editing_host),
         Direction::Forward => {
-            last_caret_position_before(no_gc, scope, scope.children_count(), scope, in_editing_host)
+            last_caret_position_before(cx, scope, scope.children_count(), scope, in_editing_host)
         },
     }
 }
 
 /// The first caret position at or after (`node`, `offset`) inside `scope`.
 fn first_caret_position_from(
-    no_gc: &NoGC,
+    cx: &mut JSContext,
     node: &Node,
     offset: u32,
     scope: &Node,
     in_editing_host: bool,
 ) -> Option<(DomRoot<Node>, u32)> {
     if let Some(text) = node.downcast::<Text>() {
-        if offset < text.upcast::<CharacterData>().Length() && node.is_visible(no_gc) {
+        if offset < text.upcast::<CharacterData>().Length() && node.is_visible(cx) {
             return Some((DomRoot::from_ref(node), offset));
         }
     }
     if !node.is::<CharacterData>() && offset < node.children_count() {
         let child = node.children().nth(offset as usize)?;
-        if let Some(position) = caret_position_before_child(&child, scope, in_editing_host, no_gc) {
+        if let Some(position) = caret_position_before_child(&child, scope, in_editing_host, cx) {
             return Some(position);
         }
     }
@@ -406,18 +406,18 @@ fn first_caret_position_from(
             break;
         }
         if let Some(text) = candidate.downcast::<Text>() {
-            if text.upcast::<CharacterData>().Length() > 0 && candidate.is_visible(no_gc) {
+            if text.upcast::<CharacterData>().Length() > 0 && candidate.is_visible(cx) {
                 return Some((candidate, 0));
             }
             continue;
         }
         if let Some(unit) = atomic_unit(&candidate, scope, in_editing_host) {
-            if atomic_is_visible(&unit, no_gc) {
+            if atomic_is_visible(&unit, cx) {
                 return position_beside(&unit, Direction::Backward);
             }
             continue;
         }
-        if candidate.is::<HTMLBRElement>() && breaks_a_line(&candidate, no_gc) {
+        if candidate.is::<HTMLBRElement>() && breaks_a_line(&candidate, cx) {
             return Some((candidate.GetParentNode()?, candidate.index()));
         }
     }
@@ -426,26 +426,26 @@ fn first_caret_position_from(
 
 /// The last caret position at or before (`node`, `offset`) inside `scope`.
 fn last_caret_position_before(
-    no_gc: &NoGC,
+    cx: &mut JSContext,
     node: &Node,
     offset: u32,
     scope: &Node,
     in_editing_host: bool,
 ) -> Option<(DomRoot<Node>, u32)> {
     if node.is::<Text>() {
-        if offset > 0 && node.is_visible(no_gc) {
+        if offset > 0 && node.is_visible(cx) {
             return Some((DomRoot::from_ref(node), offset));
         }
     }
     if !node.is::<CharacterData>() && offset > 0 {
         let child = node.children().nth(offset as usize - 1)?;
-        if let Some(position) = caret_position_after_child(&child, scope, in_editing_host, no_gc) {
+        if let Some(position) = caret_position_after_child(&child, scope, in_editing_host, cx) {
             return Some(position);
         }
         // The last caret position of an element is inside it, at its end.
-        if !child.is::<CharacterData>() && child.is_visible(no_gc) {
+        if !child.is::<CharacterData>() && child.is_visible(cx) {
             if let Some(position) = last_caret_position_before(
-                no_gc,
+                cx,
                 &child,
                 child.children_count(),
                 scope,
@@ -462,7 +462,7 @@ fn last_caret_position_before(
         if let Some(text) = candidate.downcast::<Text>() {
             let length = text.upcast::<CharacterData>().Length();
             if length > 0
-                && candidate.is_visible(no_gc)
+                && candidate.is_visible(cx)
                 && atomic_unit(&candidate, scope, in_editing_host).is_none()
             {
                 return Some((candidate, length));
@@ -470,12 +470,12 @@ fn last_caret_position_before(
             continue;
         }
         if let Some(unit) = atomic_unit(&candidate, scope, in_editing_host) {
-            if atomic_is_visible(&unit, no_gc) {
+            if atomic_is_visible(&unit, cx) {
                 return position_beside(&unit, Direction::Forward);
             }
             continue;
         }
-        if candidate.is::<HTMLBRElement>() && breaks_a_line(&candidate, no_gc) {
+        if candidate.is::<HTMLBRElement>() && breaks_a_line(&candidate, cx) {
             return Some((candidate.GetParentNode()?, candidate.index() + 1));
         }
     }
@@ -487,21 +487,21 @@ fn caret_position_before_child(
     child: &Node,
     scope: &Node,
     in_editing_host: bool,
-    no_gc: &NoGC,
+    cx: &mut JSContext,
 ) -> Option<(DomRoot<Node>, u32)> {
     if let Some(text) = child.downcast::<Text>() {
-        if text.upcast::<CharacterData>().Length() > 0 && child.is_visible(no_gc) {
+        if text.upcast::<CharacterData>().Length() > 0 && child.is_visible(cx) {
             return Some((DomRoot::from_ref(child), 0));
         }
         return None;
     }
     if let Some(unit) = atomic_unit(child, scope, in_editing_host) {
-        if atomic_is_visible(&unit, no_gc) {
+        if atomic_is_visible(&unit, cx) {
             return position_beside(&unit, Direction::Backward);
         }
         return None;
     }
-    if child.is::<HTMLBRElement>() && breaks_a_line(child, no_gc) {
+    if child.is::<HTMLBRElement>() && breaks_a_line(child, cx) {
         return Some((child.GetParentNode()?, child.index()));
     }
     None
@@ -512,10 +512,10 @@ fn caret_position_after_child(
     child: &Node,
     scope: &Node,
     in_editing_host: bool,
-    no_gc: &NoGC,
+    cx: &mut JSContext,
 ) -> Option<(DomRoot<Node>, u32)> {
     if let Some(text) = child.downcast::<Text>() {
-        if text.upcast::<CharacterData>().Length() > 0 && child.is_visible(no_gc) {
+        if text.upcast::<CharacterData>().Length() > 0 && child.is_visible(cx) {
             return Some((
                 DomRoot::from_ref(child),
                 text.upcast::<CharacterData>().Length(),
@@ -524,12 +524,12 @@ fn caret_position_after_child(
         return None;
     }
     if let Some(unit) = atomic_unit(child, scope, in_editing_host) {
-        if atomic_is_visible(&unit, no_gc) {
+        if atomic_is_visible(&unit, cx) {
             return position_beside(&unit, Direction::Forward);
         }
         return None;
     }
-    if child.is::<HTMLBRElement>() && breaks_a_line(child, no_gc) {
+    if child.is::<HTMLBRElement>() && breaks_a_line(child, cx) {
         return Some((child.GetParentNode()?, child.index() + 1));
     }
     None
@@ -554,21 +554,21 @@ fn atomic_unit(node: &Node, scope: &Node, in_editing_host: bool) -> Option<DomRo
 }
 
 /// Replaced controls are visible boxes even when they have no DOM text descendants.
-fn atomic_is_visible(node: &Node, no_gc: &NoGC) -> bool {
+fn atomic_is_visible(node: &Node, cx: &mut JSContext) -> bool {
     if !is_replaced_or_control(node) {
-        return node.is_visible(no_gc);
+        return node.is_visible(cx);
     }
     !node
         .inclusive_ancestors(ShadowIncluding::No)
         .any(|ancestor| {
             ancestor
                 .downcast::<Element>()
-                .and_then(Element::resolved_display_value)
+                .and_then(|element| element.resolved_display_value(cx))
                 == Some(DisplayOutside::None)
         })
         && node
             .downcast::<Element>()
-            .and_then(Element::style)
+            .and_then(|element| element.style(cx))
             .is_none_or(|style| {
                 style.get_inherited_box().visibility
                     == style::computed_values::visibility::T::Visible
@@ -631,35 +631,35 @@ fn position_beside(node: &Node, side: Direction) -> Option<(DomRoot<Node>, u32)>
 
 /// Whether the `<br>` element `br` breaks a line. One that ends a block after other content
 /// in it has no visual effect.
-fn breaks_a_line(br: &Node, no_gc: &NoGC) -> bool {
-    let Some(block) = br.block_node_of() else {
+fn breaks_a_line(br: &Node, cx: &mut JSContext) -> bool {
+    let Some(block) = br.block_node_of(cx) else {
         return true;
     };
     // Not `is_visible()` for a `<br>`: it takes every `<br>` in an inline formatting context for
     // an extraneous line break.
-    let is_displayed = |node: &DomRoot<Node>| {
+    let is_displayed = |cx: &mut JSContext, node: &DomRoot<Node>| {
         !node
             .inclusive_ancestors(ShadowIncluding::No)
             .any(|ancestor| {
                 ancestor.downcast::<Element>().is_some_and(|element| {
-                    element.resolved_display_value() == Some(DisplayOutside::None)
+                    element.resolved_display_value(cx) == Some(DisplayOutside::None)
                 })
             })
     };
-    let is_content_of_block = |node: &DomRoot<Node>| {
-        node.block_node_of().as_ref() == Some(&block) &&
+    let is_content_of_block = |cx: &mut JSContext, node: &DomRoot<Node>| {
+        node.block_node_of(cx).as_ref() == Some(&block) &&
             match node.downcast::<Text>() {
-                Some(text) => text.upcast::<CharacterData>().Length() > 0 && node.is_visible(no_gc),
+                Some(text) => text.upcast::<CharacterData>().Length() > 0 && node.is_visible(cx),
                 None => {
                     (node.is::<HTMLBRElement>() || node.is::<HTMLImageElement>()) &&
-                        is_displayed(node)
+                        is_displayed(cx, node)
                 },
             }
     };
     br.following_nodes(&block, ShadowIncluding::No)
-        .any(|node| is_content_of_block(&node)) ||
+        .any(|node| is_content_of_block(cx, &node)) ||
         !br.preceding_nodes(&block)
-            .any(|node| is_content_of_block(&node))
+            .any(|node| is_content_of_block(cx, &node))
 }
 
 /// Nodes past the boundary point (`node`, `offset`) in `direction`, in tree order, inside

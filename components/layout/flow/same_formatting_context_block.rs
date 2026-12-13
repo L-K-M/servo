@@ -18,19 +18,22 @@ use style::logical_geometry::LogicalAxis;
 use style::properties::ComputedValues;
 use style::servo::selector_parser::PseudoElement;
 
+use crate::containing_block::{ConstraintSpace, ContainingBlock};
 use crate::context::LayoutContext;
 use crate::flow::float::{Clear, ContainingBlockPositionInfo, SequentialLayoutState};
 use crate::flow::{
     BlockContainer, CollapsibleWithParentStartMargin, ContainingBlockPaddingAndBorder,
     ResolvedMargins, solve_containing_block_padding_and_border_for_in_flow_box, solve_margins,
 };
-use crate::fragment_tree::{BoxFragment, CollapsedBlockMargins, CollapsedMargin, FragmentFlags};
+use crate::fragment_tree::{
+    BoxFragment, CollapsedBlockMargins, CollapsedMargin, FragmentFlags, PhysicalBoxSides,
+    WithLogicalRect,
+};
 use crate::geom::{LogicalRect, LogicalSides1D, LogicalVec2};
 use crate::layout_box_base::LayoutBoxBase;
 use crate::positioned::PositioningContext;
-use crate::sizing::InlineContentSizesResult;
+use crate::sizing::{InlineContentSizesResult, compute_ratio_dependent_block_size};
 use crate::style_ext::LayoutStyle;
-use crate::{ConstraintSpace, ContainingBlock};
 
 /// A block in block flow that does not establish a new formatting context.
 #[derive(Debug, MallocSizeOf)]
@@ -92,7 +95,7 @@ impl SameFormattingContextBlock {
         collapsible_with_parent_start_margin: Option<CollapsibleWithParentStartMargin>,
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
         has_inline_parent: bool,
-    ) -> Arc<BoxFragment> {
+    ) -> WithLogicalRect<Arc<BoxFragment>> {
         let mut allows_caching = sequential_layout_state.is_none();
 
         if allows_caching &&
@@ -109,22 +112,24 @@ impl SameFormattingContextBlock {
         };
 
         let positioning_context_length = positioning_context.len();
-        let fragment = Arc::new(positioning_context.layout_maybe_position_relative_fragment(
-            layout_context,
-            containing_block,
-            &self.base,
-            |positioning_context| {
-                self.layout_in_flow_non_replaced_block_level(
-                    layout_context,
-                    positioning_context,
-                    containing_block,
-                    sequential_layout_state,
-                    collapsible_with_parent_start_margin,
-                    ignore_block_margins_for_stretch,
-                    has_inline_parent,
-                )
-            },
-        ));
+        let fragment = positioning_context
+            .layout_maybe_position_relative_fragment(
+                layout_context,
+                containing_block,
+                &self.base,
+                |positioning_context| {
+                    self.layout_in_flow_non_replaced_block_level(
+                        layout_context,
+                        positioning_context,
+                        containing_block,
+                        sequential_layout_state,
+                        collapsible_with_parent_start_margin,
+                        ignore_block_margins_for_stretch,
+                        has_inline_parent,
+                    )
+                },
+            )
+            .map_fragment(Arc::new);
 
         // We currently do not allow caching `SameFormattingContextBlock` box layout results if they
         // contain absolutely positioned children.
@@ -162,7 +167,7 @@ impl SameFormattingContextBlock {
         collapsible_with_parent_start_margin: Option<CollapsibleWithParentStartMargin>,
         ignore_block_margins_for_stretch: LogicalSides1D<bool>,
         has_inline_parent: bool,
-    ) -> BoxFragment {
+    ) -> WithLogicalRect<BoxFragment> {
         let style = &self.base.style;
         let layout_style = self.contents.layout_style(&self.base);
         let containing_block_writing_mode = containing_block.style.writing_mode;
@@ -176,8 +181,10 @@ impl SameFormattingContextBlock {
             pbm,
             block_sizes,
             depends_on_block_constraints,
+            tentative_block_size,
             block_stretch_size,
             justify_self,
+            preferred_aspect_ratio,
             automatic_block_size,
             ..
         } = solve_containing_block_padding_and_border_for_in_flow_box(
@@ -196,7 +203,7 @@ impl SameFormattingContextBlock {
         } = solve_margins(
             containing_block,
             &pbm,
-            containing_block_for_children.size.inline,
+            containing_block_for_children.inline_size(),
             justify_self,
         );
 
@@ -271,7 +278,7 @@ impl SameFormattingContextBlock {
                     block_start: sequential_layout_state.bfc_relative_block_position,
                     block_start_margins_not_collapsed: sequential_layout_state.current_margin,
                     inline_start,
-                    inline_end: inline_start + containing_block_for_children.size.inline,
+                    inline_end: inline_start + containing_block_for_children.inline_size(),
                 };
                 Some(sequential_layout_state.replace_containing_block_position_info(new_cb_offsets))
             },
@@ -327,14 +334,6 @@ impl SameFormattingContextBlock {
             }
         }
 
-        let tentative_block_size = if is_anonymous {
-            // Anonymous blocks do not establish a containing block for their children,
-            // so we can't use that. However, they always have their sizing properties
-            // set to their initial values, so it's fine to use the default.
-            &Default::default()
-        } else {
-            &containing_block_for_children.size.block
-        };
         let collapsed_through = collapsible_margins_in_children.collapsed_through &&
             pbm.padding_border_sums.block.is_zero() &&
             tentative_block_size.definite_or_min().is_zero();
@@ -353,6 +352,12 @@ impl SameFormattingContextBlock {
             block_stretch_size,
             || content_block_size.into(),
             false, /* is_table */
+            || {
+                compute_ratio_dependent_block_size(
+                    preferred_aspect_ratio,
+                    containing_block_for_children.inline_size(),
+                )
+            },
         );
 
         // If the final block size is different than the intrinsic size of the contents,
@@ -415,7 +420,7 @@ impl SameFormattingContextBlock {
             },
             size: LogicalVec2 {
                 block: block_size,
-                inline: containing_block_for_children.size.inline,
+                inline: containing_block_for_children.inline_size(),
             },
         };
 
@@ -432,17 +437,16 @@ impl SameFormattingContextBlock {
             );
         }
 
-        BoxFragment::new(
+        let fragment = BoxFragment::new(
             base_fragment_info,
             style.clone(),
             flow_layout.fragments,
-            content_rect.as_physical(Some(containing_block)),
-            pbm.padding.to_physical(containing_block_writing_mode),
-            pbm.border.to_physical(containing_block_writing_mode),
-            margin.to_physical(containing_block_writing_mode),
+            content_rect.as_physical_deprecated(containing_block),
+            PhysicalBoxSides::from_pbm(&pbm, margin, containing_block_writing_mode),
             flow_layout.specific_layout_info,
         )
         .with_baselines(flow_layout.baselines)
-        .with_block_level_layout_info(block_margins_collapsed_with_children, clearance)
+        .with_block_level_layout_info(block_margins_collapsed_with_children, clearance);
+        WithLogicalRect::new(fragment, content_rect)
     }
 }

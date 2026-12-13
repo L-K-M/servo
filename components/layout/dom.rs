@@ -2,7 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::OnceCell;
 use std::marker::PhantomData;
+use std::sync::atomic::Ordering;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use layout_api::{
@@ -20,6 +22,7 @@ use style::selector_parser::PseudoElement;
 use style::values::specified::box_::DisplayOutside as StyloDisplayOutside;
 use web_atoms::{local_name, ns};
 
+use crate::BoxTree;
 use crate::cell::{ArcRefCell, WeakRefCell};
 use crate::context::LayoutContext;
 use crate::dom_traversal::{Contents, NodeAndStyleInfo};
@@ -92,7 +95,17 @@ impl InnerDOMLayoutData {
 
     fn repair_style(&self, node: &ServoLayoutNode, context: &SharedStyleContext) {
         if let Some(layout_object) = &*self.self_box.borrow() {
-            layout_object.repair_style(context, node, &node.style(context));
+            let new_style = node.style(context);
+            let style = if node.as_element().is_some_and(|element| element.is_root()) {
+                BoxTree::style_with_writing_mode_source_style(
+                    new_style,
+                    &BoxTree::writing_mode_source_style(context, *node),
+                )
+            } else {
+                new_style
+            };
+
+            layout_object.repair_style(context, node, &style);
         }
 
         for pseudo_layout_data in self.pseudo_boxes.iter() {
@@ -396,7 +409,11 @@ impl GenericLayoutDataTrait for DOMLayoutData {
         self
     }
 
-    fn set_text_run_selection(&self, new_range: Option<RangeAny<Utf32CodeUnits>>) -> bool {
+    fn set_text_run_selection(
+        &self,
+        new_range: Option<RangeAny<Utf32CodeUnits>>,
+        new_paints_caret: bool,
+    ) -> bool {
         let inner = self.0.borrow();
         // When `::first-letter` is used, one DOM text node can generate multiple text runs
         // so there isn’t a single place to set the new range
@@ -409,6 +426,11 @@ impl GenericLayoutDataTrait for DOMLayoutData {
         }
         if let Some(LayoutBox::Text(text_run)) = &*inner.self_box.borrow() {
             *text_run.borrow().run_data.selection.borrow_mut() = new_range;
+            text_run
+                .borrow()
+                .run_data
+                .paints_caret
+                .store(new_paints_caret, Ordering::Relaxed);
             true
         } else {
             false
@@ -885,13 +907,26 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         let Display::GeneratingBox(display) = box_style.display.into() else {
             return false;
         };
-        let contents = || {
-            assert!(
-                self.pseudo_element_chain().is_empty(),
-                "Shouldn't try to rebuild box tree from a pseudo-element"
-            );
-            Contents::for_element(info.node, layout_context)
-        };
+        assert!(
+            self.pseudo_element_chain().is_empty(),
+            "Shouldn't try to rebuild box tree from a pseudo-element"
+        );
+
+        // Do not attempt this kind of incremental layout when elements are in the top layer.
+        //
+        // TODO: This can cause a full box tree rebuild to escape to the entire page, so this should
+        // be handled incrementally as well. It requires special handling for the backdrop pseudo,
+        // which we do not implement yet.
+        let was_in_top_layer = self.with_layout_box_base(|base| base.style.in_top_layer());
+        if info.style.in_top_layer() || was_in_top_layer != Some(false) {
+            return false;
+        }
+
+        // TODO: Use a `LazyCell` once `LazyCell::into_inner()` stabilizes.
+        let contents = OnceCell::new();
+        let compute_contents = || Contents::for_element(info.node, layout_context);
+        let display =
+            || display.used_value_for_contents(contents.get_or_init(compute_contents), &info);
         match layout_box {
             LayoutBox::DisplayContents(..) => false,
             LayoutBox::BlockLevel(block_level) => {
@@ -906,7 +941,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                         let DisplayGeneratingBox::OutsideInside {
                             outside: DisplayOutside::Block,
                             inside: display_inside,
-                        } = display
+                        } = display()
                         else {
                             return false;
                         };
@@ -914,7 +949,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                             BlockLevelCreator::new_for_inflow_block_level_element(
                                 &info,
                                 display_inside,
-                                contents(),
+                                contents.into_inner().unwrap_or_else(compute_contents),
                                 independent_formatting_context.propagated_data,
                             ),
                             BlockLevelCreator::Independent { .. }
@@ -962,7 +997,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                     true
                 },
                 InlineItem::Atomic(atomic_box, _, _) => {
-                    let flags = match contents() {
+                    let flags = match contents.get_or_init(compute_contents) {
                         Contents::NonReplaced(_) => FragmentFlags::empty(),
                         Contents::Replaced(_) => FragmentFlags::IS_REPLACED,
                         Contents::Widget(_) => FragmentFlags::IS_WIDGET,
@@ -1002,7 +1037,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             },
             LayoutBox::TableLevelBox(table_level_box) => match table_level_box {
                 TableLevelBox::Caption(caption) => {
-                    if display !=
+                    if display() !=
                         DisplayGeneratingBox::LayoutInternal(DisplayLayoutInternal::TableCaption)
                     {
                         return false;
@@ -1011,7 +1046,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                     true
                 },
                 TableLevelBox::Cell(table_cell) => {
-                    if display !=
+                    if display() !=
                         DisplayGeneratingBox::LayoutInternal(DisplayLayoutInternal::TableCell)
                     {
                         return false;

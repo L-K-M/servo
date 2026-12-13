@@ -296,8 +296,9 @@ pub(crate) fn is_rendered(element: &Element) -> bool {
     }
     // Layout styles the outermost `svg` element unless it is inside a
     // `display: none` element.
+    // The `is_display_none` queries above have brought the style data up to date.
     outermost_svg.is_some_and(|svg| {
-        svg.style()
+        svg.style_without_reflow()
             .is_some_and(|style| !style.get_box().display.is_none())
     })
 }

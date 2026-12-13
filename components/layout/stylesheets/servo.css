@@ -402,10 +402,6 @@ input[type="radio"]:checked:disabled::after {
   border-color: grey;
 }
 
-td[align="left"]    { text-align: left; }
-td[align="center"]  { text-align: center; }
-td[align="right"]   { text-align: right; }
-
 center { text-align: -moz-center; }
 
 label { cursor: default; }
@@ -573,4 +569,20 @@ slot {
 
 *::selection {
   background: rgba(176, 214, 255, 1.0);
+}
+
+/* Ensure the entire document uses the same writing mode, until we support orthogonal flows. */
+:not(:root, html:root > body:first-of-type),
+::before,
+::after,
+::backdrop,
+::file-selector-button,
+::marker,
+::details-content,
+::color-swatch,
+::slider-fill,
+::slider-thumb,
+::slider-track,
+::-moz-progress-bar {
+  writing-mode: inherit !important;
 }

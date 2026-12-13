@@ -38,13 +38,14 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::iterators::{
     PrePostIteration, ShadowIncluding, UnrootedFollowingFlatTreeNodesTraversal,
 };
-use crate::dom::node::{Node, NodeTraits};
 use crate::dom::range::Range;
 use crate::dom::selection_range::{RootedSelectionBoundary, SelectionBoundary, SelectionRange};
 use crate::dom::staticrange::StaticRange;
 use crate::dom::traversal::FlatTreeForSelectionNoGcTraversal;
-use crate::dom::types::{HTMLBRElement, ShadowRoot, Text};
-use crate::dom::{CharacterData, FlatTreeParent, NodeDamage, NodeFlags, StartOrEnd};
+use crate::dom::types::{HTMLBRElement, HTMLInputElement, HTMLTextAreaElement, ShadowRoot, Text};
+use crate::dom::{
+    CharacterData, Element, FlatTreeParent, Node, NodeDamage, NodeFlags, NodeTraits, StartOrEnd,
+};
 
 mod geometry;
 pub(crate) mod modify;
@@ -82,6 +83,9 @@ pub(crate) struct Selection {
     /// * Boundaries are in flat tree order.
     #[custom_trace]
     visible_range: AtomicRefCell<Option<SelectionRange>>,
+    /// Whether or not a blinking caret needs to be rendered for this selection when it
+    /// is 0-length.
+    paints_caret: Cell<bool>,
     /// The [`Direction`] of this [`Selection`] which determines which endpoint of
     /// [`Self::range`] is the anchor and which is the focus.
     direction: Cell<Direction>,
@@ -104,6 +108,7 @@ impl Selection {
             range: Default::default(),
             live_range: MutNullableDom::new(None),
             visible_range: Default::default(),
+            paints_caret: Cell::new(false),
             direction: Cell::new(Direction::Directionless),
             has_scheduled_selectionchange_event: Cell::new(false),
             visible_selection_dirty: Cell::new(false),
@@ -409,6 +414,13 @@ impl Selection {
             return;
         }
 
+        self.paints_caret.set(
+            self.range
+                .borrow()
+                .as_ref()
+                .is_some_and(|range| self.should_paint_caret(range, no_gc)),
+        );
+
         let previously_flagged_nodes = self
             .iter_nodes_with_overlaps_document_selection_flag(no_gc)
             .collect();
@@ -424,6 +436,7 @@ impl Selection {
             previously_flagged_nodes,
             flat_tree_selection.as_ref(),
             &self.document,
+            self.paints_caret.get(),
         );
         self.set_visible_range(no_gc, flat_tree_selection);
         // Element boundary points, including empty paragraphs, have no text-run selection
@@ -480,6 +493,22 @@ impl Selection {
             node = child;
         }
         (node, offset)
+    }
+
+    fn should_paint_caret(&self, range: &SelectionRange, no_gc: &NoGC) -> bool {
+        if let Some(shadow_root) = range.end.container.containing_shadow_root() {
+            let host = shadow_root.host_unrooted(no_gc);
+            if host.is::<HTMLInputElement>() || host.is::<HTMLTextAreaElement>() {
+                // This is the case where, if `selection_for_text_node` returns a selection
+                // it is a `TextInput` selection
+                return true;
+            }
+        }
+        // This is the case where, if `selection_for_text_node` returns a selection,
+        // it is a document selection. Downstream: a collapsed document selection is only
+        // made visible as a caret in the focused editing context (`caret_is_visible`), so
+        // the same rule decides whether text runs paint it.
+        range.collapsed() && self.caret_is_visible()
     }
 
     /// <https://w3c.github.io/selection-api/#dfn-schedule-a-selectionchange-event>
@@ -1843,6 +1872,10 @@ impl<'no_gc> FlatTreeSelection<'no_gc> {
         })
     }
 
+    fn is_collapsed(&self) -> bool {
+        self.start.container == self.end.container && self.start.offset == self.end.offset
+    }
+
     fn range_for_character_data(&self, character_data: &CharacterData) -> RangeAny<Utf32CodeUnits> {
         let text = character_data.data();
         let node: &Node = character_data.upcast();
@@ -1905,6 +1938,13 @@ impl<'no_gc> Iterator for VisibleSelectionTraversal<'no_gc> {
                     {
                         self.skip_subtree = true;
                     }
+
+                    if let Some(element) = node.downcast::<Element>() &&
+                        let Some(shadow_root) = element.shadow_root() &&
+                        shadow_root.is_user_agent_widget()
+                    {
+                        self.skip_subtree = true;
+                    }
                     return Some(node);
                 },
                 PrePostIteration::Leave(node) => {
@@ -1929,6 +1969,8 @@ struct VisibleSelectionFlagUpdate<'no_gc> {
     used_user_select_cache: FxHashMap<UnrootedDom<'no_gc, Node>, UsedUserSelect>,
     /// Whether or not this update requires a display list update.
     needs_new_display_list: bool,
+    /// Whether or not the caret needs to be painted for the visible selection.
+    paints_caret: bool,
 }
 
 impl<'no_gc> VisibleSelectionFlagUpdate<'no_gc> {
@@ -1937,12 +1979,14 @@ impl<'no_gc> VisibleSelectionFlagUpdate<'no_gc> {
         previously_flagged_nodes: FxHashSet<UnrootedDom<'no_gc, Node>>,
         flat_tree_selection: Option<&FlatTreeSelection<'_>>,
         document: &Document,
+        paints_caret: bool,
     ) {
         let mut update = Self {
             no_gc,
             previously_flagged_nodes,
             used_user_select_cache: Default::default(),
             needs_new_display_list: false,
+            paints_caret,
         };
 
         if let Some(flat_tree_selection) = flat_tree_selection {
@@ -1992,7 +2036,7 @@ impl<'no_gc> VisibleSelectionFlagUpdate<'no_gc> {
         character_data: &CharacterData,
         range: Option<RangeAny<Utf32CodeUnits>>,
     ) {
-        if character_data.set_text_run_selection(range) {
+        if character_data.set_text_run_selection(range, self.paints_caret) {
             self.needs_new_display_list = true;
         } else {
             // Note: This isn't just necessary when the `CharacterData` doesn't have a
@@ -2011,7 +2055,9 @@ impl<'no_gc> VisibleSelectionFlagUpdate<'no_gc> {
                 flat_tree_selection.range_for_character_data(character_data)
             });
             self.set_character_data_selection(character_data, range);
-        } else if node.set_element_selection(flat_tree_selection.is_some()) {
+        } else if node.set_element_selection(
+            flat_tree_selection.is_some_and(|selection| !selection.is_collapsed()),
+        ) {
             self.needs_new_display_list = true;
         }
     }
