@@ -5928,6 +5928,7 @@ impl Document {
     /// hint comes from changed: recascading alone reuses its previous hints.
     fn rematch_root_color_scheme_hint(&self, no_gc: &NoGC) {
         if let Some(root) = self.GetDocumentElement() {
+            root.dirty_presentational_hints();
             root.restyle(no_gc, NodeDamage::Style);
             self.note_dirty_element(no_gc, &root);
         }
