@@ -7,6 +7,11 @@ when an upstream merge drops the change. Each upstream merge reviews every entry
 [AGENTS.md](AGENTS.md)). Describe changes through engine behavior and synthetic test
 cases; never name a website.
 
+Regression tests of entries that were dropped because upstream now has the change stay
+as coverage and have no entry: `tests/wpt/mozilla/tests/mozilla/svg-element-dataset.html`
+(`dataset` on SVG elements) and `test_commit_without_composition` in
+`components/servo/tests/webview.rs` (committed input-method text).
+
 | Change | Commits | Why | Check | Drop when |
 |---|---|---|---|---|
 | Script: `document.open()` stops loading only during a navigation | This PR | Step 8 of the document open steps stops loading only when the document's navigable has an ongoing navigation; v0.7.0 stopped it for every document with a node navigable, so opening a frame's document after it loaded cancelled its requests and image loads. When it does stop loading, it now runs the whole of stop loading, which also aborts the descendant documents and cancels a planned form navigation, where v0.7.0 aborted only the document. A window now notes an ongoing navigation when `navigate` sets one, when an iframe loads a new document into it, and while a planned form navigation waits for its task (the standard starts it at once); since v0.9.0 following a hyperlink calls `navigate` at once. A `javascript:` URL navigation, a navigation that an unload prompt cancels, stopping loading, the window's next document and the document becoming inactive forget it. Navigations that the constellation starts (session history, the embedder) go unseen, as do `src` navigations of an iframe whose document runs in another event loop, and one that ends without a document (a 204 response, a download) stays noted, so `document.open()` then stops loading as before | `./mach test-wpt --profile medium --headless tests/wpt/tests/html/webappapis/dynamic-markup-insertion/opening-the-input-stream/ tests/wpt/mozilla/tests/mozilla/document-abort-settles-requests.html` (`abort.sub.window.js`, the two `abort-refresh-multisecond` tests and the new form, fragment and `javascript:` cases failed before the change) | Upstream tracks the ongoing navigation that `document.open()` checks |
