@@ -124,14 +124,8 @@ impl Selection {
             self.layout_caret_position(cx, &focus_node, focus_offset, movement)
                 .map(|(node, offset, x, upstream)| (node, offset, Some(x), upstream))
         } else {
-            moved_position(
-                cx,
-                &focus_node,
-                focus_offset,
-                direction,
-                granularity,
-            )
-            .map(|(node, offset)| (node, offset, None, false))
+            moved_position(cx, &focus_node, focus_offset, direction, granularity)
+                .map(|(node, offset)| (node, offset, None, false))
         };
         let Some((node, offset, x, prefer_upstream)) = position else {
             return;
@@ -637,7 +631,7 @@ fn breaks_a_line(br: &Node, cx: &mut JSContext) -> bool {
     };
     // Not `is_visible()` for a `<br>`: it takes every `<br>` in an inline formatting context for
     // an extraneous line break.
-    let is_displayed = |cx: &mut JSContext, node: &DomRoot<Node>| {
+    let is_displayed = |cx: &mut JSContext, node: &Node| {
         !node
             .inclusive_ancestors(ShadowIncluding::No)
             .any(|ancestor| {
@@ -646,7 +640,7 @@ fn breaks_a_line(br: &Node, cx: &mut JSContext) -> bool {
                 })
             })
     };
-    let is_content_of_block = |cx: &mut JSContext, node: &DomRoot<Node>| {
+    let is_content_of_block = |cx: &mut JSContext, node: &Node| {
         node.block_node_of(cx).as_ref() == Some(&block) &&
             match node.downcast::<Text>() {
                 Some(text) => text.upcast::<CharacterData>().Length() > 0 && node.is_visible(cx),
