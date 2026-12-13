@@ -27,6 +27,18 @@ pub(crate) enum PageLoadStrategy {
     Normal,
 }
 
+impl PageLoadStrategy {
+    /// The strategy that the value of a "pageLoadStrategy" capability names. The value is
+    /// compared as a string, not as its JSON text, which would include the quotes.
+    fn from_capability(strategy: &Value) -> Self {
+        match strategy.as_str() {
+            Some("none") => PageLoadStrategy::None,
+            Some("eager") => PageLoadStrategy::Eager,
+            _ => PageLoadStrategy::Normal,
+        }
+    }
+}
+
 // Need a different implementation for ToString than Display
 #[expect(clippy::to_string_trait_impl)]
 impl ToString for PageLoadStrategy {
@@ -194,10 +206,8 @@ impl Handler {
         // Step 9.1. Let strategy be the result of getting property "pageLoadStrategy" from capabilities.
         match capabilities.get("pageLoadStrategy") {
             // If strategy is a string, set the session's page loading strategy to strategy.
-            Some(strategy) => match strategy.to_string().as_str() {
-                "none" => session.page_loading_strategy = PageLoadStrategy::None,
-                "eager" => session.page_loading_strategy = PageLoadStrategy::Eager,
-                _ => session.page_loading_strategy = PageLoadStrategy::Normal,
+            Some(strategy) => {
+                session.page_loading_strategy = PageLoadStrategy::from_capability(strategy)
             },
             // Otherwise, set the page loading strategy to normal and set a property of capabilities
             // with name "pageLoadStrategy" and value "normal".
@@ -268,5 +278,25 @@ impl Handler {
         self.session = Some(session);
 
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::PageLoadStrategy;
+
+    #[test]
+    fn page_load_strategy_capability_is_read_as_a_string() {
+        for (capability, strategy) in [
+            (json!("none"), PageLoadStrategy::None),
+            (json!("eager"), PageLoadStrategy::Eager),
+            (json!("normal"), PageLoadStrategy::Normal),
+            (json!("other"), PageLoadStrategy::Normal),
+            (json!(1), PageLoadStrategy::Normal),
+        ] {
+            assert_eq!(PageLoadStrategy::from_capability(&capability), strategy);
+        }
     }
 }
