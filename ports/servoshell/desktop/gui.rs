@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(any(
     target_os = "windows",
     target_os = "linux",
@@ -19,14 +19,14 @@ use std::fs;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use accesskit::Affine;
 use dpi::PhysicalSize;
 use egui::text::{CCursor, CCursorRange};
 use egui::text_edit::TextEditState;
 use egui::{
     Button, FontDefinitions, Id, Key, Label, LayerId, Modifiers, Order, PaintCallback, Panel, Vec2,
-    WidgetInfo, WidgetType, pos2,
+    WidgetInfo, WidgetType,
 };
 #[cfg(any(
     target_os = "windows",
@@ -47,8 +47,8 @@ use euclid::{Length, Point2D, Rect, Scale, Size2D};
 use log::info;
 use log::warn;
 use servo::{
-    DeviceIndependentPixel, DevicePixel, Image, LoadStatus, OffscreenRenderingContext, PixelFormat,
-    RenderingContext, WebView, WebViewId,
+    DeviceIndependentPixel, DevicePixel, EmbedderControlId, Image, LoadStatus,
+    OffscreenRenderingContext, PixelFormat, RenderingContext, TooltipControl, WebView, WebViewId,
 };
 use url::Url;
 use winit::event::WindowEvent;
@@ -56,9 +56,17 @@ use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::Window;
 
 use crate::desktop::event_loop::AppEvent;
-use crate::desktop::headed_window;
+use crate::desktop::headed_window::{self, TOOLTIP_DELAY};
+use crate::desktop::webview_widget::WebViewWidget;
 use crate::running_app_state::{RunningAppState, UserInterfaceCommand};
 use crate::window::{ServoShellWindow, TopLevelWebViewCreationRequest};
+
+pub struct ActiveTooltip {
+    id: EmbedderControlId,
+    webview_id: WebViewId,
+    text: String,
+    shown_at: Instant,
+}
 
 /// The user interface of a headed servoshell. Currently this is implemented via
 /// egui.
@@ -78,6 +86,8 @@ pub struct Gui {
     /// The text to display in the status bar on the bottom of the window.
     status_text: Option<String>,
 
+    pub tooltip: Option<ActiveTooltip>,
+
     /// Whether or not the current `WebView` can navigate backward.
     can_go_back: bool,
 
@@ -89,9 +99,20 @@ pub struct Gui {
     /// These need to be cached across egui draw calls.
     favicon_textures: HashMap<WebViewId, (egui::TextureHandle, egui::load::SizedTexture)>,
 
-    /// AccessKit tree updates pending the next egui tick.
+    /// A record of accessibility tree ids that correspond to extant WebViews and have already been
+    /// sent to AccessKit. This is used to avoid focusing a grafted tree before it has been sent.
+    /// Pruned at the end of each GUI update.
+    sent_webview_accesskit_trees: HashSet<accesskit::TreeId>,
+
+    /// AccessKit tree updates pending to be sent during the next call to [`Self::update`].
     /// This allows us to ensure that graft nodes are sent before the subtrees they graft.
     pending_accesskit_updates: Vec<accesskit::TreeUpdate>,
+
+    /// Whether the [`WebViewWidget`] corresponding to the currently active [`WebView`] has keyboard
+    /// focus within the egui interface. This remains `true` even if the application loses system
+    /// focus, so that application focus can be re-set to the [`WebViewWidget`] once the application
+    /// regains system focus.
+    webview_widget_focused: bool,
 }
 
 fn truncate_with_ellipsis(input: &str, max_length: usize) -> String {
@@ -220,6 +241,7 @@ impl Gui {
         event_loop_proxy: EventLoopProxy<AppEvent>,
         rendering_context: Rc<OffscreenRenderingContext>,
         initial_url: Url,
+        device_pixel_override: Option<f32>,
     ) -> Self {
         rendering_context
             .make_current()
@@ -248,6 +270,10 @@ impl Gui {
             // On platforms where winit fails to obtain a system theme, fall back to a light theme
             // since it is the more common default.
             options.fallback_theme = egui::Theme::Light;
+
+            options.zoom_factor = device_pixel_override.map_or(1.0, |device_pixel_override| {
+                device_pixel_override / winit_window.scale_factor() as f32
+            });
         });
 
         Self {
@@ -258,25 +284,24 @@ impl Gui {
             location_dirty: false,
             load_status: LoadStatus::Complete,
             status_text: None,
+            tooltip: None,
             can_go_back: false,
             can_go_forward: false,
             favicon_textures: Default::default(),
+            sent_webview_accesskit_trees: Default::default(),
             pending_accesskit_updates: vec![],
+            webview_widget_focused: false,
         }
     }
 
-    pub(crate) fn has_keyboard_focus(&self) -> bool {
-        self.context
-            .egui_ctx
-            .memory(|memory| memory.focused().is_some())
+    /// See [`webview_widget_focused`](#structfield.webview_widget_focused)
+    pub(crate) fn webview_widget_focused(&self) -> bool {
+        self.webview_widget_focused
     }
 
-    pub(crate) fn surrender_focus(&self) {
-        self.context.egui_ctx.memory_mut(|memory| {
-            if let Some(focused) = memory.focused() {
-                memory.surrender_focus(focused);
-            }
-        });
+    /// See [`webview_widget_focused`](#structfield.webview_widget_focused)
+    pub(crate) fn set_webview_widget_focused(&mut self, focused: bool) {
+        self.webview_widget_focused = focused;
     }
 
     pub(crate) fn on_window_event(
@@ -592,9 +617,12 @@ impl Gui {
                                         info
                                     });
                                     if new_window_button.clicked() {
-                                        let url = Url::parse("servo:newtab").expect("Should be able to unconditionally parse 'servo:newtab' as URL");
+                                        let url = Url::parse("servo:newtab")
+                                            .expect("'servo:newtab' should be valid");
                                         window.queue_user_interface_command(
-                                            UserInterfaceCommand::NewWindow(TopLevelWebViewCreationRequest::WithUrl(url)),
+                                            UserInterfaceCommand::NewWindow(
+                                                TopLevelWebViewCreationRequest::WithUrl(url),
+                                            ),
                                         );
                                     }
                                 },
@@ -607,38 +635,57 @@ impl Gui {
                 *toolbar_height = Length::default();
             }
 
-            let scale =
-                Scale::<_, DeviceIndependentPixel, DevicePixel>::new(ctx.pixels_per_point());
-
-            headed_window.for_each_active_dialog(window, |dialog| dialog.update(ctx));
-
             // If the top parts of the GUI changed size, then update the size of the WebView and also
             // the size of its RenderingContext.
-            let available_rect = ctx.available_rect_before_wrap();
+            let webview_rect = ctx.available_rect_before_wrap();
+            headed_window.for_each_active_dialog(window, |dialog| dialog.update(ctx, webview_rect));
 
-            // Build a graft node for each WebView.
-            let affine = {
-                // The grafted WebView tree reports bounds in device pixels relative to the
-                // WebView's own origin, so this node supplies the offset of the WebView within
-                // the window, and scales it to the same scale as the rest of the nodes in egui's
-                // AccessKit tree.
-                let scale = (1.0 / window.platform_window().hidpi_scale_factor().get()) as f64;
-                let x = available_rect.min.x as f64;
-                let y = available_rect.min.y as f64;
-                Affine::new([scale, 0.0, 0.0, scale, x, y])
-            };
-            for (webview_id, webview) in window.webviews() {
-                if let Some(tree_id) = webview.accesskit_tree_id() {
-                    let id = egui::Id::new(webview_id);
-                    ctx.accesskit_node_builder(id, |node| {
-                        node.set_tree_id(tree_id);
-                        // Only the transform is set: AccessKit consumers exclude graft nodes from
-                        // the presented tree, so bounds on this node would never be read.
-                        node.set_transform(affine);
-                    });
+            // Some other widget may have claimed focus on this tick, so detect if the currently
+            // focused egui widget is still a WebView.
+            let focused_widget = ctx.memory(|memory| memory.focused());
+            if focused_widget.is_some_and(|focused_widget| {
+                !window
+                    .webview_collection()
+                    .values()
+                    .any(|webview| egui::Id::new(webview.id()) == focused_widget)
+            }) {
+                self.webview_widget_focused = false;
+            }
+
+            // Create a WebViewWidget for each webview, not just the active one, so that every
+            // webview gets an AccessKit graft node. This prevents any TreeUpdates from inactive
+            // webviews from causing a panic in AccessKit.
+            let scale_factor =
+                Scale::<_, DeviceIndependentPixel, DevicePixel>::new(ctx.pixels_per_point());
+            let active_webview = window.active_webview();
+            for (_, webview) in window.webviews() {
+                let webview_active = active_webview.as_ref() == Some(&webview);
+                let webview_contains_focus = webview_active && self.webview_widget_focused;
+
+                // AccessKit will panic if we try to focus a graft node whose grafted tree hasn't
+                // been sent yet, so we need to keep track of whether a TreeUpdate containing the
+                // grafted tree has been sent before focusing the WebViewWidget if accessibility is
+                // active.
+                let tree_id_sent = webview
+                    .accesskit_tree_id()
+                    .is_none_or(|tree_id| self.sent_webview_accesskit_trees.contains(&tree_id));
+                let can_take_focus = webview_active && webview.focused() && tree_id_sent;
+                let panel = WebViewWidget::new(
+                    webview.clone(),
+                    scale_factor,
+                    webview_rect,
+                    webview_contains_focus,
+                    can_take_focus,
+                );
+
+                // If focus moves into the WebView via keyboard or assistive technology, then we need
+                // to update the GUI state to reflect that.
+                if ctx.add(panel).gained_focus() {
+                    self.webview_widget_focused = true;
                 }
             }
-            let size = Size2D::new(available_rect.width(), available_rect.height()) * scale;
+
+            let size = Size2D::new(webview_rect.width(), webview_rect.height()) * scale_factor;
             if let Some(webview) = window.active_webview() &&
                 size != webview.size()
             {
@@ -653,16 +700,29 @@ impl Gui {
                     ctx.clone(),
                     LayerId::new(Order::Tooltip, Id::new("tooltip")),
                     "tooltip layer".into(),
-                    pos2(0.0, available_rect.max.y),
+                    webview_rect.right_bottom(),
                 )
                 .show(|ui| ui.add(Label::new(status_text.clone()).extend()));
+            }
+
+            if let Some(tooltip) = &self.tooltip &&
+                tooltip.shown_at.elapsed() >= TOOLTIP_DELAY
+            {
+                egui::Tooltip::always_open(
+                    ctx.clone(),
+                    LayerId::new(Order::Tooltip, Id::new("embedder_tooltip")),
+                    "embedder tooltip layer".into(),
+                    webview_rect.right_bottom(),
+                )
+                .at_pointer()
+                .show(|ui| ui.add(Label::new(tooltip.text.clone()).extend()));
             }
 
             window.repaint_webviews();
 
             if let Some(render_to_parent) = rendering_context.render_to_parent_callback() {
                 ctx.layer_painter(LayerId::background()).add(PaintCallback {
-                    rect: available_rect,
+                    rect: webview_rect,
                     callback: Arc::new(CallbackFn::new(move |info, painter| {
                         let clip = info.viewport_in_pixels();
                         let rect_in_parent = Rect::new(
@@ -688,8 +748,18 @@ impl Gui {
             .as_mut()
             .expect("guaranteed by Gui::new()");
         for tree_update in self.pending_accesskit_updates.drain(..) {
+            let tree_id = tree_update.tree_id;
             adapter.update_if_active(|| tree_update);
+            self.sent_webview_accesskit_trees.insert(tree_id);
         }
+
+        // Prune any AccessKit tree ids which don't correspond to extant WebViews.
+        self.sent_webview_accesskit_trees.retain(|tree_id| {
+            window
+                .webview_collection()
+                .values()
+                .any(|webview| webview.accesskit_tree_id() == Some(*tree_id))
+        });
     }
 
     /// Paint the GUI, as of the last update.
@@ -747,6 +817,52 @@ impl Gui {
             .and_then(|webview| webview.status_text());
         let old_status = std::mem::replace(&mut self.status_text, state_status);
         old_status != self.status_text
+    }
+
+    pub(crate) fn show_tooltip(&mut self, webview_id: WebViewId, control: &TooltipControl) {
+        self.tooltip = Some(ActiveTooltip {
+            id: control.id,
+            webview_id,
+            text: control.text.clone(),
+            shown_at: Instant::now(),
+        });
+    }
+
+    /// Clears the tooltip only if it is still the one identified by `id`, so a late hide
+    /// for an old tooltip doesn't remove a newer one.
+    pub(crate) fn hide_tooltip(&mut self, id: EmbedderControlId) -> bool {
+        if self
+            .tooltip
+            .as_ref()
+            .is_some_and(|tooltip| tooltip.id == id)
+        {
+            self.tooltip = None;
+            return true;
+        }
+        false
+    }
+
+    /// restart the delay if a tooltip is waiting to be shown. Return true if this did.
+    pub(crate) fn restart_pending_tooltip_delay(&mut self) -> bool {
+        match self.tooltip {
+            Some(ref mut tooltip) if tooltip.shown_at.elapsed() != Duration::from_millis(0) => {
+                tooltip.shown_at = Instant::now();
+                true
+            },
+            _ => false,
+        }
+    }
+
+    pub(crate) fn dismiss_tooltips_for_webview(&mut self, webview_id: WebViewId) -> bool {
+        if self
+            .tooltip
+            .as_ref()
+            .is_some_and(|tooltip| tooltip.webview_id == webview_id)
+        {
+            self.tooltip = None;
+            return true;
+        }
+        false
     }
 
     fn update_can_go_back_and_forward(&mut self, window: &ServoShellWindow) -> bool {
@@ -846,6 +962,7 @@ fn load_pending_favicons(
             continue;
         };
         let Some(favicon) = webview.favicon() else {
+            texture_cache.remove(&id);
             continue;
         };
 

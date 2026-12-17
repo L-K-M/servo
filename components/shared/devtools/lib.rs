@@ -168,7 +168,7 @@ pub struct ObjectPreview {
     pub entries: Option<Vec<(DebuggerValue, DebuggerValue)>>,
     pub own_properties: Option<Vec<PropertyDescriptor>>,
     pub own_properties_length: Option<u32>,
-    pub function: Option<FunctionPreview>,
+    pub function: Option<Box<FunctionPreview>>,
     pub array_length: Option<u32>,
     pub items: Option<Vec<DebuggerValue>>,
 }
@@ -430,6 +430,9 @@ pub enum DevtoolScriptControlMsg {
     ),
     /// Get a unique XPath selector for the node.
     GetXPath(PipelineId, String, GenericSender<String>),
+    /// Get the computed background color of the node or
+    /// its nearest ancestor with a non-transparent background.
+    GetBackgroundColor(PipelineId, String, GenericSender<Vec<f32>>),
     /// Get inner/outer HTML on a node.
     GetInnerOrOuterHTML(
         PipelineId,
@@ -584,10 +587,20 @@ pub struct HttpRequest {
 }
 
 #[derive(Debug, PartialEq, MallocSizeOf)]
+pub struct HttpResponseBody {
+    pub data: bytes::Bytes,
+    pub truncated: bool,
+    /// Total number of (decompressed) bytes received from the network,
+    /// including any bytes that were dropped due to the truncation limit.
+    /// When `truncated` is false this equals `data.len()`.
+    pub content_size: usize,
+}
+
+#[derive(Debug, PartialEq, MallocSizeOf)]
 pub struct HttpResponse {
     pub headers: Option<HeaderMap>,
     pub status: HttpStatus,
-    pub body: Option<bytes::Bytes>,
+    pub body: Option<HttpResponseBody>,
     pub from_cache: bool,
     pub pipeline_id: PipelineId,
     pub browsing_context_id: BrowsingContextId,

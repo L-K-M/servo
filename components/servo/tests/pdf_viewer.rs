@@ -678,7 +678,7 @@ pdf_viewer_test! {
 
         for (path, content_type) in [
             ("/doc.pdf", "application/pdf"),
-            ("/params.pdf", "application/pdf;x=y"),
+            ("/params.pdf", "application/pdf"),
         ] {
             let url = base.join(path).unwrap();
             test.load(&url);
@@ -919,8 +919,9 @@ pdf_viewer_test! {
         // The module reports at once, while the body is held back.
         let test = PdfTest::new(ViewerFiles::new("report(root.dataset.pdfState);"), |_| {});
         let (server, base, log) = start_server(move |path, response| match path {
-            "/other.html" => serve_html(response, "<!DOCTYPE html>other"),
-            _ => serve_streamed_pdf(response, LARGE_PDF_LENGTH, false, &server_probe),
+            "/large.pdf" => serve_streamed_pdf(response, LARGE_PDF_LENGTH, false, &server_probe),
+            // The other page, and its favicon: the probe must only count the PDF's body.
+            _ => serve_html(response, "<!DOCTYPE html>other"),
         });
 
         test.webview.load(base.join("/large.pdf").unwrap());

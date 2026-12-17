@@ -42,6 +42,7 @@ use profile_traits::time::{
 };
 use profile_traits::{path, time_profile};
 use rustc_hash::FxHashMap;
+use script::HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE;
 use script::layout_dom::{
     ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
 };
@@ -67,7 +68,9 @@ use style::invalidation::stylesheets::StylesheetInvalidationSet;
 use style::media_queries::{MediaList, MediaType};
 use style::properties::style_structs::Font;
 use style::properties::{ComputedValues, LonghandId, NonCustomPropertyId, PropertyId, ShorthandId};
-use style::queries::values::PrefersColorScheme;
+use style::queries::values::{
+    PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
+};
 use style::selector_parser::{PseudoElement, SnapshotMap};
 use style::servo::media_features::PointerCapabilities;
 use style::shared_lock::{SharedRwLock, StylesheetGuards};
@@ -83,12 +86,13 @@ use style_traits::{CSSPixel, SpeculativePainter};
 use stylo_atoms::Atom;
 use url::Url;
 use webrender_api::ExternalScrollId;
-use webrender_api::units::{DevicePixel, LayoutVector2D};
+use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
 use crate::display_list::{
     DisplayListBuilder, HitTest, ImageTones, PaintTimingHandler, StackingContextTree,
+    TopLayerContents,
 };
 use crate::dom::NodeExt;
 use crate::query::{
@@ -240,6 +244,11 @@ pub struct LayoutThread {
     ///
     /// If this changed, then we need to create a new display list.
     previously_highlighted_dom_node: Cell<Option<OpaqueNode>>,
+
+    /// The nodes in the top layer, in painting order, as of the latest reflow.
+    ///
+    /// If this changed, then we need to create a new stacking context tree and display list.
+    top_layer: RefCell<Vec<OpaqueNode>>,
 
     /// Handler for all Paint Timings
     paint_timing_handler: RefCell<Option<PaintTimingHandler>>,
@@ -549,8 +558,14 @@ impl Layout for LayoutThread {
     ) -> Option<ScrollContainerResponse> {
         with_layout_state(|| {
             let node = unsafe { node.as_ref().map(|node| ServoLayoutNode::new(node)) };
-            let viewport_overflow = self.box_tree.borrow().as_ref()?.viewport_overflow;
-            process_scroll_container_query(node, flags, viewport_overflow)
+            let box_tree = self.box_tree.borrow();
+            let box_tree = box_tree.as_ref()?;
+            process_scroll_container_query(
+                node,
+                flags,
+                box_tree.viewport_overflow,
+                box_tree.writing_mode(),
+            )
         })
     }
 
@@ -997,6 +1012,8 @@ impl LayoutThread {
         let device = Device::new(
             ComputedValues::initial_values_with_font_override(font),
             Box::new(LayoutFontMetricsProvider(config.font_context.clone())),
+            Box::from(HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE),
+            config.document_random_hasher_key,
             MediaData {
                 media_type: MediaType::screen(),
                 quirks_mode: QuirksMode::NoQuirks,
@@ -1006,6 +1023,10 @@ impl LayoutThread {
                 prefers_color_scheme: config.theme.into(),
                 primary_pointer_capabilities: PointerCapabilities::default(),
                 all_pointer_capabilities: PointerCapabilities::default(),
+                // TODO: Obtain these from the embedder via a delegate or preferences.
+                prefers_contrast: PrefersContrast::NoPreference,
+                prefers_reduced_motion: PrefersReducedMotion::NoPreference,
+                prefers_reduced_transparency: PrefersReducedTransparency::NoPreference,
             },
         );
 
@@ -1046,6 +1067,7 @@ impl LayoutThread {
             image_tones: Default::default(),
             debug: opts::get().debug.clone(),
             previously_highlighted_dom_node: Cell::new(None),
+            top_layer: Default::default(),
             paint_timing_handler: Default::default(),
             pending_container_timing_records: Default::default(),
             user_stylesheets: config.user_stylesheets,
@@ -1471,6 +1493,14 @@ impl LayoutThread {
             self.need_new_display_list.set(true);
         }
 
+        if *self.top_layer.borrow() != reflow_request.new_top_layer {
+            self.need_new_stacking_context_tree.set(true);
+            self.need_new_display_list.set(true);
+            self.top_layer
+                .borrow_mut()
+                .clone_from(&reflow_request.new_top_layer);
+        }
+
         let layout_context = LayoutContext {
             style_context: self.build_shared_style_context(
                 guards,
@@ -1694,6 +1724,7 @@ impl LayoutThread {
             fragment_tree,
             viewport_details,
             self.id.into(),
+            TopLayerContents::new(&self.top_layer.borrow()),
             !self.have_ever_generated_display_list.get(),
             &self.debug,
         );
@@ -1911,7 +1942,7 @@ impl LayoutThread {
         // Send empty display list.
         let paint_info = PaintDisplayListInfo::new(
             reflow_request.viewport_details,
-            Size2D::zero(),
+            LayoutRect::zero(),
             self.id.into(),
             reflow_request.epoch,
             AxesScrollSensitivity {

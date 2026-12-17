@@ -1,7 +1,7 @@
 # Servo for Combray
 
 Independent downstream source for [Combray](https://github.com/L-K-M/Combray),
-based on Servo v0.8.0 (`4e136d8ef31b7c4748fbfac606ca463f3efd7537`).
+based on Servo v0.9.0 (`d3c09dcb1e33f1106af961a2bb2e9db953b1edf8`).
 The app pins a tested commit from the newest `combray/0.N` branch, which
 follows upstream releases. Its build instructions, native bridge and
 validation evidence live in the Combray repository.
@@ -88,7 +88,7 @@ For more detailed build instructions, see the Servo Book under [Getting the Code
    "emulator" \
    "ndk;29.0.14206865" \
    "platform-tools" \
-   "platforms;android-37" \
+   "platforms;android-37.2" \
    "system-images;android-37;google_apis;x86_64"
   ```
 - Follow the instructions above for the platform you are building on

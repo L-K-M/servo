@@ -24,7 +24,7 @@ use crate::context::LayoutContext;
 use crate::dom::{LayoutBox, WeakLayoutBox};
 use crate::dom_traversal::{NodeAndStyleInfo, NonReplacedContents};
 use crate::formatting_contexts::IndependentFormattingContext;
-use crate::fragment_tree::{BoxFragment, Fragment, FragmentFlags};
+use crate::fragment_tree::{BoxFragment, FragmentChildren, FragmentFlags};
 use crate::geom::{PhysicalPoint, PhysicalRect, PhysicalSize};
 use crate::layout_box_base::LayoutBoxBase;
 use crate::positioned::{AbsolutelyPositionedBox, PositioningContext};
@@ -147,7 +147,7 @@ impl TaffyContainer {
 pub(crate) struct TaffyItemBox {
     pub(crate) taffy_layout: taffy::Layout,
     pub(crate) taffy_baselines: taffy::Baselines,
-    pub(crate) child_fragments: Vec<Fragment>,
+    pub(crate) child_fragments: FragmentChildren,
     pub(crate) positioning_context: PositioningContext,
     pub(crate) style: Arc<ComputedValues>,
     pub(crate) taffy_level_box: TaffyItemBoxInner,
@@ -184,7 +184,7 @@ impl TaffyItemBox {
         Self {
             taffy_layout: Default::default(),
             taffy_baselines: taffy::Baselines::NONE,
-            child_fragments: Vec::new(),
+            child_fragments: Default::default(),
             positioning_context: PositioningContext::default(),
             style,
             taffy_level_box: inner,
@@ -282,7 +282,7 @@ impl SpecificTaffyGridInfo {
         };
 
         // Convert padding box to Taffy type
-        let containing_block_border = containing_block_fragment.border;
+        let containing_block_border = containing_block_fragment.border();
         let border_left = containing_block_border.left.to_f32_px();
         let border_top = containing_block_border.top.to_f32_px();
 
@@ -303,7 +303,7 @@ impl SpecificTaffyGridInfo {
         );
 
         // Convert grid area into a PhysicalRect, and adjust it to be relative to the content box.
-        let containing_block_padding = containing_block_fragment.padding;
+        let containing_block_padding = containing_block_fragment.padding();
         PhysicalRect::new(
             PhysicalPoint::new(
                 Au::from_f32_px(area.left) -

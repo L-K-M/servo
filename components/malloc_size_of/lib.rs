@@ -52,7 +52,7 @@ use std::ffi::CString;
 use std::hash::{BuildHasher, Hash};
 use std::ops::{Range, RangeInclusive};
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 
 use cookie::Cookie;
 use resvg::usvg::fontdb::Source;
@@ -128,8 +128,8 @@ impl<T: MallocConditionalSizeOf> MallocConditionalSizeOf for [T] {
 }
 
 impl<T: MallocSizeOf, const N: usize> MallocSizeOf for Box<[T; N]> {
-    fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
-        N * size_of::<T>()
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.iter().map(|value| value.size_of(ops)).sum()
     }
 }
 
@@ -602,6 +602,47 @@ where
     }
 }
 
+impl<K, V> MallocSizeOf for hashlink::LruCache<K, V>
+where
+    K: Eq + Hash + MallocSizeOf,
+    V: MallocSizeOf,
+{
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        // LruCache is a wrapper around LinkedHashMap, which unfortunately does not expose capacity.
+        let pointer_size = size_of::<*const ()>();
+        self.iter()
+            .map(|(key, value)| {
+                // We estimate the size here by assuming that each LinkedHashMap entry costs the
+                // slot itself plus one pointers for each of the two links, and then the size of the
+                // key and value.
+                (3 * pointer_size) + size_of::<(K, V)>() + key.size_of(ops) + value.size_of(ops)
+            })
+            .sum()
+    }
+}
+
+impl<K, V> MallocConditionalSizeOf for hashlink::LruCache<K, V>
+where
+    K: Eq + Hash + MallocConditionalSizeOf,
+    V: MallocConditionalSizeOf,
+{
+    fn conditional_size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        // LruCache is a wrapper around LinkedHashMap, which unfortunately does not expose capacity.
+        let pointer_size = size_of::<*const ()>();
+        self.iter()
+            .map(|(key, value)| {
+                // We estimate the size here by assuming that each LinkedHashMap entry costs the
+                // slot itself plus one pointers for each of the two links, and then the size of the
+                // key and value.
+                (3 * pointer_size) +
+                    size_of::<(K, V)>() +
+                    key.conditional_size_of(ops) +
+                    value.conditional_size_of(ops)
+            })
+            .sum()
+    }
+}
+
 // PhantomData is always 0.
 impl<T> MallocSizeOf for std::marker::PhantomData<T> {
     fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
@@ -638,6 +679,13 @@ impl<T: MallocConditionalSizeOf> MallocConditionalSizeOf for OnceLock<T> {
         self.get()
             .map(|interior| interior.conditional_size_of(ops))
             .unwrap_or_default()
+    }
+}
+
+impl MallocSizeOf for Once {
+    fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
+        // Currently hard to measure
+        0
     }
 }
 
@@ -682,7 +730,7 @@ impl<T: MallocSizeOf> MallocConditionalSizeOf for servo_arc::Arc<T> {
 
 /// Recover the allocation base: `Arc::as_ptr`/`Rc::as_ptr` point at the data
 /// after the two reference counts in the `#[repr(C)]` heap allocation.
-fn refcounted_allocation_base<T>(data: *const T) -> *const T {
+pub fn refcounted_allocation_base<T>(data: *const T) -> *const T {
     let data_offset = std::mem::align_of::<T>().max(std::mem::size_of::<usize>() * 2);
     data.wrapping_byte_sub(data_offset)
 }
@@ -1280,6 +1328,12 @@ impl MallocSizeOf for content_security_policy::Policy {
     }
 }
 
+impl MallocSizeOf for content_security_policy::CspList {
+    fn size_of(&self, ops: &mut MallocSizeOfOps) -> usize {
+        self.0.size_of(ops)
+    }
+}
+
 malloc_size_of_hash_map!(indexmap::IndexMap<K, V, S>);
 malloc_size_of_hash_set!(indexmap::IndexSet<T, S>);
 
@@ -1295,6 +1349,7 @@ malloc_size_of_is_0!(content_security_policy::PolicyDisposition);
 malloc_size_of_is_0!(content_security_policy::PolicySource);
 malloc_size_of_is_0!(content_security_policy::sandboxing_directive::SandboxingFlagSet);
 malloc_size_of_is_0!(encoding_rs::Decoder);
+malloc_size_of_is_0!(font_types::Tag);
 malloc_size_of_is_0!(http::StatusCode);
 malloc_size_of_is_0!(http::Method);
 malloc_size_of_is_0!(icu_locale_core::subtags::Language);
@@ -1307,6 +1362,9 @@ malloc_size_of_is_0!(resvg::usvg::fontdb::Style);
 malloc_size_of_is_0!(resvg::usvg::fontdb::Weight);
 malloc_size_of_is_0!(resvg::usvg::fontdb::Stretch);
 malloc_size_of_is_0!(resvg::usvg::fontdb::Language);
+// The Skrifa font type isn't zero-sized, but it's opaque to us, so
+// we cannot effectively measure it.
+malloc_size_of_is_0!(skrifa::Font);
 malloc_size_of_is_0!(std::num::NonZeroU16);
 malloc_size_of_is_0!(std::num::NonZeroU32);
 malloc_size_of_is_0!(std::num::NonZeroU64);
@@ -1325,6 +1383,9 @@ malloc_size_of_is_0!(style::font_face::SourceList);
 malloc_size_of_is_0!(style::properties::ComputedValues);
 malloc_size_of_is_0!(style::properties::declaration_block::PropertyDeclarationBlock);
 malloc_size_of_is_0!(style::queries::values::PrefersColorScheme);
+malloc_size_of_is_0!(style::queries::values::PrefersContrast);
+malloc_size_of_is_0!(style::queries::values::PrefersReducedMotion);
+malloc_size_of_is_0!(style::queries::values::PrefersReducedTransparency);
 malloc_size_of_is_0!(style::stylesheets::Stylesheet);
 malloc_size_of_is_0!(style::stylesheets::FontFaceRule);
 malloc_size_of_is_0!(style::values::specified::source_size_list::SourceSizeList);

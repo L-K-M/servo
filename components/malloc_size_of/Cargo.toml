@@ -22,6 +22,8 @@ crossbeam-channel = { workspace = true }
 data-url = { workspace = true }
 encoding_rs = { workspace = true }
 euclid = { workspace = true }
+font-types = { workspace = true }
+hashlink = { workspace = true }
 headers = { workspace = true }
 http = { workspace = true }
 hyper_serde = { workspace = true }
@@ -38,6 +40,7 @@ resvg = { workspace = true }
 serde_core = { workspace = true }
 servo-allocator = { workspace = true }
 servo_arc = { workspace = true }
+skrifa = { workspace = true }
 smallvec = { workspace = true }
 string_cache = { workspace = true }
 stylo = { workspace = true }
