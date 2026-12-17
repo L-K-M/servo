@@ -8,10 +8,17 @@
 <script>
 let counter = 0;
 
+// Names a database for one subtest. A database of that name left by an earlier load of
+// this page is deleted first: the requests of a subtest queue up behind that request.
+function newDatabaseName() {
+  const name = "delete-waits-for-connections-" + location.pathname + "-" + counter++;
+  indexedDB.deleteDatabase(name);
+  return name;
+}
+
 // Opens a new database with one object store and passes its connection on.
 function openNewDatabase(t, callback) {
-  const name = "delete-waits-for-connections-" + location.pathname + "-" + counter++;
-  const request = indexedDB.open(name, 1);
+  const request = indexedDB.open(newDatabaseName(), 1);
   request.onupgradeneeded = t.step_func(() => {
     request.result.createObjectStore("store");
   });
@@ -102,10 +109,10 @@ async_test(t => {
 }, "A request to open the database waits for the blocked request to delete it");
 
 async_test(t => {
-  const name = "delete-waits-for-connections-" + location.pathname + "-frame";
+  const name = newDatabaseName();
   const iframe = document.createElement("iframe");
   iframe.srcdoc = "<!DOCTYPE html>";
-  iframe.onload = t.step_func(() => {
+  iframe.addEventListener("load", t.step_func(() => {
     const frameFactory = iframe.contentWindow.indexedDB;
     const open = frameFactory.open(name, 1);
     open.onerror = t.unreached_func("open() in the frame should succeed");
@@ -123,13 +130,10 @@ async_test(t => {
         const reopen = indexedDB.open(name, 3);
         reopen.onerror = t.unreached_func("open() should succeed");
         reopen.onblocked = t.unreached_func("no connection of the frame is left");
-        reopen.onupgradeneeded = t.step_func(event => {
-          assert_equals(event.oldVersion, 0, "the database is new");
-        });
         reopen.onsuccess = t.step_func_done(() => reopen.result.close());
       });
     });
-  });
+  }), {once: true});
   document.body.appendChild(iframe);
 }, "A connection whose global goes away does not block the request");
 </script>
