@@ -468,7 +468,9 @@ pub enum ConnectionMsg {
         id: Uuid,
         /// The name of the connection.
         name: String,
-        version: u64,
+        /// The version the database is being upgraded to,
+        /// or `None` when the database is being deleted.
+        version: Option<u64>,
         old_version: u64,
     },
     /// A `blocked` event should be fired for a connection.
@@ -486,6 +488,16 @@ pub enum ConnectionMsg {
     },
     /// Ask script to recheck whether a transaction can commit now.
     TxnMaybeCommit { db_name: String, txn: u64 },
+}
+
+/// A message from the backend to a request to delete a database.
+#[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+pub enum DeleteDatabaseMsg {
+    /// A `blocked` event should be fired at the request:
+    /// connections to the database, which has this version, are still open.
+    Blocked { old_version: u64 },
+    /// The database, which had this version, is deleted.
+    Deleted { old_version: u64 },
 }
 
 #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -601,7 +613,7 @@ pub enum SyncOperation {
 
     /// Deletes the database
     DeleteDatabase(
-        GenericCallback<BackendResult<u64>>,
+        GenericCallback<BackendResult<DeleteDatabaseMsg>>,
         ImmutableOrigin,
         // Database name.
         String,

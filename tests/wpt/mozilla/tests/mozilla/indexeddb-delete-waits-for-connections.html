@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>IndexedDB: deleting a database waits for its open connections</title>
+<link rel="help" href="https://www.w3.org/TR/IndexedDB/#delete-a-database">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+let counter = 0;
+
+// Opens a new database with one object store and passes its connection on.
+function openNewDatabase(t, callback) {
+  const name = "delete-waits-for-connections-" + location.pathname + "-" + counter++;
+  const request = indexedDB.open(name, 1);
+  request.onupgradeneeded = t.step_func(() => {
+    request.result.createObjectStore("store");
+  });
+  request.onerror = t.unreached_func("open() should succeed");
+  request.onsuccess = t.step_func(() => callback(request.result));
+}
+
+async_test(t => {
+  openNewDatabase(t, db => {
+    const events = [];
+    db.onversionchange = t.step_func(event => {
+      events.push("versionchange");
+      assert_equals(event.oldVersion, 1, "oldVersion of versionchange");
+      assert_equals(event.newVersion, null, "newVersion of versionchange");
+    });
+
+    const request = indexedDB.deleteDatabase(db.name);
+    request.onerror = t.unreached_func("deleteDatabase() should succeed");
+    request.onblocked = t.step_func(event => {
+      events.push("blocked");
+      assert_equals(event.oldVersion, 1, "oldVersion of blocked");
+      assert_equals(event.newVersion, null, "newVersion of blocked");
+      assert_equals(request.readyState, "pending", "the blocked request is not done");
+
+      // The database still exists: the connection that blocks the request works.
+      const transaction = db.transaction("store", "readwrite");
+      transaction.objectStore("store").put("value", "key");
+      transaction.onabort = t.unreached_func("the transaction should complete");
+      transaction.oncomplete = t.step_func(() => {
+        events.push("complete");
+        db.close();
+      });
+    });
+    request.onsuccess = t.step_func_done(event => {
+      assert_array_equals(events, ["versionchange", "blocked", "complete"]);
+      assert_equals(event.oldVersion, 1, "oldVersion of success");
+      assert_equals(event.newVersion, null, "newVersion of success");
+      assert_equals(request.result, undefined, "result of the request");
+    });
+  });
+}, "A connection that stays open blocks the request and can still run a transaction");
+
+async_test(t => {
+  openNewDatabase(t, db => {
+    db.onversionchange = t.step_func(() => db.close());
+
+    const request = indexedDB.deleteDatabase(db.name);
+    request.onerror = t.unreached_func("deleteDatabase() should succeed");
+    request.onblocked = t.unreached_func("a connection that closes does not block the request");
+    request.onsuccess = t.step_func(event => {
+      assert_equals(event.oldVersion, 1, "oldVersion of success");
+
+      // The database is gone: opening it again creates it.
+      const reopen = indexedDB.open(db.name);
+      reopen.onerror = t.unreached_func("open() should succeed");
+      reopen.onupgradeneeded = t.step_func(event => {
+        assert_equals(event.oldVersion, 0, "the database is new");
+        assert_equals(reopen.result.objectStoreNames.length, 0, "it has no object stores");
+      });
+      reopen.onsuccess = t.step_func_done(() => reopen.result.close());
+    });
+  });
+}, "A connection that closes in its versionchange handler does not block the request");
+
+async_test(t => {
+  openNewDatabase(t, db => {
+    const events = [];
+    const request = indexedDB.deleteDatabase(db.name);
+    request.onerror = t.unreached_func("deleteDatabase() should succeed");
+    request.onblocked = t.step_func(() => {
+      events.push("blocked");
+      db.close();
+    });
+    request.onsuccess = t.step_func(() => events.push("deleted"));
+
+    // This request is queued behind the request to delete the database.
+    const reopen = indexedDB.open(db.name);
+    reopen.onerror = t.unreached_func("open() should succeed");
+    reopen.onupgradeneeded = t.step_func(event => {
+      events.push("upgradeneeded");
+      assert_equals(event.oldVersion, 0, "the database is new");
+    });
+    reopen.onsuccess = t.step_func_done(() => {
+      assert_array_equals(events, ["blocked", "deleted", "upgradeneeded"]);
+      reopen.result.close();
+    });
+  });
+}, "A request to open the database waits for the blocked request to delete it");
+
+async_test(t => {
+  const name = "delete-waits-for-connections-" + location.pathname + "-frame";
+  const iframe = document.createElement("iframe");
+  iframe.srcdoc = "<!DOCTYPE html>";
+  iframe.onload = t.step_func(() => {
+    const frameFactory = iframe.contentWindow.indexedDB;
+    const open = frameFactory.open(name, 1);
+    open.onerror = t.unreached_func("open() in the frame should succeed");
+    open.onsuccess = t.step_func(() => {
+      // The frame keeps its connection open.
+      const request = indexedDB.deleteDatabase(name);
+      request.onerror = t.unreached_func("deleteDatabase() should succeed");
+      request.onblocked = t.step_func(() => iframe.remove());
+
+      // The frame also has a request queued behind the request to delete the database.
+      frameFactory.open(name, 2);
+
+      request.onsuccess = t.step_func(() => {
+        // Neither the frame's connection nor its request holds up the next request.
+        const reopen = indexedDB.open(name, 3);
+        reopen.onerror = t.unreached_func("open() should succeed");
+        reopen.onblocked = t.unreached_func("no connection of the frame is left");
+        reopen.onupgradeneeded = t.step_func(event => {
+          assert_equals(event.oldVersion, 0, "the database is new");
+        });
+        reopen.onsuccess = t.step_func_done(() => reopen.result.close());
+      });
+    });
+  });
+  document.body.appendChild(iframe);
+}, "A connection whose global goes away does not block the request");
+</script>
