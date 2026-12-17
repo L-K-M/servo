@@ -12,7 +12,9 @@ use script_bindings::reflector::reflect_dom_object;
 use servo_base::generic_channel::GenericSend;
 use servo_url::origin::ImmutableOrigin;
 use storage_traits::client_storage::StorageProxyMap;
-use storage_traits::indexeddb::{BackendResult, IndexedDBThreadMsg, SyncOperation};
+use storage_traits::indexeddb::{
+    BackendResult, DeleteDatabaseMsg, IndexedDBThreadMsg, SyncOperation,
+};
 use stylo_atoms::Atom;
 use uuid::Uuid;
 
@@ -41,7 +43,7 @@ struct OpenRequestListener {
 impl OpenRequestListener {
     /// The continuation of the parallel steps of
     /// <https://www.w3.org/TR/IndexedDB/#dom-idbfactory-deletedatabase>
-    fn handle_delete_db(&self, cx: &mut JSContext, result: BackendResult<u64>) {
+    fn handle_delete_db(&self, cx: &mut JSContext, result: BackendResult<DeleteDatabaseMsg>) {
         // Step 4.1: Let result be the result of deleting a database, with storageKey, name, and request.
         // Note: done with the `result` argument.
 
@@ -53,6 +55,18 @@ impl OpenRequestListener {
 
         let open_request = self.open_request.root();
         let global = open_request.global();
+
+        let result = match result {
+            Ok(DeleteDatabaseMsg::Blocked { old_version }) => {
+                // <https://www.w3.org/TR/IndexedDB/#delete-a-database>
+                // Step 8: fire a version change event named blocked at request
+                // with db’s version and null.
+                // Note: the request is not done, the backend is waiting for connections to close.
+                return open_request.dispatch_blocked(cx, old_version, None);
+            },
+            Ok(DeleteDatabaseMsg::Deleted { old_version }) => Ok(old_version),
+            Err(error) => Err(error),
+        };
 
         // Note: setting the done flag here as it is done in both branches below.
         open_request.idbrequest.set_ready_state_done();
