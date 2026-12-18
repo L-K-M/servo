@@ -1026,8 +1026,10 @@ impl VirtualMethods for HTMLSelectElement {
 
     fn handle_event(&self, cx: &mut js::context::JSContext, event: &Event) {
         self.super_type().unwrap().handle_event(cx, event);
+        // Close the picker when focus moves away from this element. Gaining focus must
+        // not close it: the `mousedown` that opens the picker also focuses the element.
         if let Some(event) = event.downcast::<FocusEvent>() &&
-            *event.upcast::<Event>().type_() != *"blur"
+            *event.upcast::<Event>().type_() == *"blur"
         {
             self.owner_document()
                 .embedder_controls()

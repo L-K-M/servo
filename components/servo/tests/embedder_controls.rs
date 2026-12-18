@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use euclid::Point2D;
 use servo::{
-    DeviceIntPoint, EmbedderControl, InputMethodType, MouseButton, Scroll, WebViewBuilder,
+    DeviceIntPoint, EmbedderControl, InputMethodType, JSValue, MouseButton, Scroll, WebViewBuilder,
     WebViewPoint, WebViewVector,
 };
 use url::Url;
@@ -53,6 +53,50 @@ fn test_control_show_and_hide() {
         DeviceIntPoint::new(10, 20)
     );
     servo_test.spin(|| delegate.number_of_controls_hidden.get() != 1);
+}
+
+/// A click on a `<select>` that is not focused yet opens its picker on `mousedown` and
+/// then focuses the element. That focus change must not close the picker again, while
+/// focus moving on to another element does close it.
+#[test]
+fn test_select_picker_stays_open_after_click_focuses_select() {
+    let servo_test = ServoTest::new();
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+    let webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(
+            Url::parse(
+                "data:text/html,\
+                    <!DOCTYPE html>\
+                        <select id=select style=\"position: absolute; top: 20px; left: 10px; width: 100px; height: 100px\">\
+                            <option>one</option>\
+                            <option>two</option>\
+                        </select>\
+                        <button id=other>other</button>",
+            )
+            .unwrap(),
+        )
+        .build();
+
+    show_webview_and_wait_for_rendering_to_be_ready(&servo_test, &webview, &delegate);
+    click_at_point(&webview, Point2D::new(50., 50.), MouseButton::Primary);
+    servo_test.spin(|| delegate.number_of_controls_shown.get() != 1);
+
+    // The whole click has been handled once the page can answer: the element has focus.
+    let result = evaluate_javascript(&servo_test, webview.clone(), "document.activeElement.id");
+    assert_eq!(result, Ok(JSValue::String("select".into())));
+
+    assert!(matches!(
+        delegate.controls_shown.borrow()[0],
+        EmbedderControl::SelectElement(_)
+    ));
+    assert_eq!(delegate.number_of_controls_shown.get(), 1);
+    assert_eq!(delegate.number_of_controls_hidden.get(), 0);
+
+    // Moving focus to another element closes the picker.
+    let _ = evaluate_javascript(&servo_test, webview.clone(), "other.focus()");
+    servo_test.spin(|| delegate.number_of_controls_hidden.get() != 1);
+    assert_eq!(delegate.number_of_controls_shown.get(), 1);
 }
 
 #[test]
