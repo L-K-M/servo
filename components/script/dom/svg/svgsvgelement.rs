@@ -32,7 +32,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::SVGSVGElementBinding::SVGSVGElementMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
-use crate::dom::bindings::root::{DomRoot, LayoutDom};
+use crate::dom::bindings::root::{DomRoot, LayoutDom, MutNullableDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::console::Console;
@@ -47,6 +47,7 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
+use crate::dom::svg::svganimatedrect::SVGAnimatedRect;
 use crate::dom::svg::svgcircleelement::SVGCircleElement;
 use crate::dom::svg::svgellipseelement::SVGEllipseElement;
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
@@ -60,6 +61,7 @@ pub(crate) struct SVGSVGElement {
     #[no_trace]
     uuid: Uuid,
     viewbox_ratio: Cell<Option<f32>>,
+    view_box: MutNullableDom<SVGAnimatedRect>,
     // The XML source of subtree rooted at this SVG element, serialized into
     // a base64 encoded `data:` url. This is cached to avoid recomputation
     // on each layout and must be invalidated when the subtree changes.
@@ -77,6 +79,7 @@ impl SVGSVGElement {
             svggraphicselement: SVGGraphicsElement::new_inherited(local_name, prefix, document),
             uuid: Uuid::new_v4(),
             viewbox_ratio: Default::default(),
+            view_box: Default::default(),
             cached_serialized_data_url: Default::default(),
         }
     }
@@ -504,6 +507,12 @@ impl SVGSVGElementMethods<crate::DomTypeHolder> for SVGSVGElement {
     fn CreateSVGRect(&self, cx: &mut JSContext) -> DomRoot<DOMRect> {
         DOMRect::new(cx, &self.global(), 0., 0., 0., 0.)
     }
+
+    /// <https://svgwg.org/svg2-draft/types.html#__svg__SVGFitToViewBox__viewBox>
+    fn ViewBox(&self, cx: &mut JSContext) -> DomRoot<SVGAnimatedRect> {
+        self.view_box
+            .or_init(|| SVGAnimatedRect::new(cx, self.upcast()))
+    }
 }
 
 impl VirtualMethods for SVGSVGElement {
@@ -520,6 +529,15 @@ impl VirtualMethods for SVGSVGElement {
         self.super_type()
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
+
+        if attr.local_name() == &local_name!("viewBox") && attr.namespace() == &ns!() {
+            if let Some(view_box) = self.view_box.get() {
+                match mutation {
+                    AttributeMutation::Set(..) => view_box.attribute_changed(Some(&**attr.value())),
+                    AttributeMutation::Removed => view_box.attribute_changed(None),
+                }
+            }
+        }
 
         self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
     }
