@@ -41,6 +41,20 @@ impl ScriptWindowProxies {
             .collect()
     }
 
+    /// The window proxies in this event loop whose parent is `parent`, in no particular order.
+    pub(crate) fn child_window_proxies(&self, parent: &WindowProxy) -> Vec<DomRoot<WindowProxy>> {
+        self.map
+            .borrow()
+            .values()
+            .filter(|proxy| {
+                proxy.parent().is_some_and(|proxy_parent| {
+                    proxy_parent.browsing_context_id() == parent.browsing_context_id()
+                })
+            })
+            .map(|proxy| proxy.as_rooted())
+            .collect()
+    }
+
     pub(crate) fn insert(&self, id: BrowsingContextId, proxy: &WindowProxy) {
         self.map.borrow_mut().insert(id, Dom::from_ref(proxy));
     }

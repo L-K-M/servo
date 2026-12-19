@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>The frame that looks its sibling up</title>
+<script>
+function attempt(read) {
+  try {
+    return read();
+  } catch (error) {
+    return error.name;
+  }
+}
+
+parent.postMessage({
+  namedFrameReport: {
+    parentIsCrossOrigin: attempt(() => parent.document && "same origin"),
+    length: attempt(() => parent.length),
+    siblingByName: attempt(() => parent["sibling-frame"].marker),
+    siblingByNameInFrames: attempt(() => parent.frames["sibling-frame"].marker),
+    siblingByNameIsSiblingByIndex: attempt(() => parent["sibling-frame"] === parent[3]),
+    otherOriginByIndex: attempt(() => parent[2].marker),
+    otherOriginByName: attempt(() => typeof parent["other-origin-frame"]),
+    hasOwnOtherOrigin: attempt(() =>
+      Object.prototype.hasOwnProperty.call(parent, "other-origin-frame")),
+    duplicateByIndex: attempt(() => parent[1].marker),
+    duplicateByName: attempt(() => typeof parent["duplicate-name"]),
+    selfNamedByNewName: attempt(() => parent["self-named"].marker),
+    selfNamedByOldName: attempt(() => typeof parent["named-by-parent"]),
+    selfByName: attempt(() => parent["asking-frame"] === window),
+    missingName: attempt(() => typeof parent["no-such-frame"]),
+    emptyName: attempt(() => typeof parent[""]),
+    siblingMarkerOnParent: attempt(() => typeof parent.marker),
+    hasOwnSibling: attempt(() => Object.prototype.hasOwnProperty.call(parent, "sibling-frame")),
+    siblingEnumerable: attempt(() =>
+      Object.getOwnPropertyDescriptor(parent, "sibling-frame").enumerable),
+    keysHaveSibling: attempt(() => Object.keys(parent).includes("sibling-frame")),
+  },
+}, "*");
+</script>

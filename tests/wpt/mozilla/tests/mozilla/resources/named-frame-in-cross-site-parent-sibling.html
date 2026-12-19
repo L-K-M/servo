@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>The frame that is looked up</title>
+<script>
+var marker = "sibling marker";
+// Loaded with a query, the frame gives itself that name.
+if (location.search) {
+  window.name = location.search.substring(1);
+}
+</script>

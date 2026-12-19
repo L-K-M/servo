@@ -1,0 +1,101 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>A frame finds a same-origin sibling by name through its cross-site parent</title>
+<link rel="help" href="https://html.spec.whatwg.org/multipage/#windowproxy-getownproperty">
+<link rel="help" href="https://html.spec.whatwg.org/multipage/#document-tree-child-navigable-target-name-property-set">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script src="/common/get-host-info.sub.js"></script>
+<body>
+<script>
+// The frames are from another site than this page, so that this page's window is in
+// another event loop than theirs. Two of them are from another origin of that site,
+// which shares the event loop of the asking frame.
+const hostInfo = get_host_info();
+const path = "/_mozilla/mozilla/resources/";
+const askingOrigin = hostInfo.HTTP_NOTSAMESITE_ORIGIN;
+const otherOrigin = "http://www2." + hostInfo.NOTSAMESITE_HOST + hostInfo.HTTP_PORT_ELIDED;
+
+function addFrame(name, origin, file) {
+  return new Promise(resolve => {
+    const frame = document.createElement("iframe");
+    frame.name = name;
+    frame.src = origin + path + file;
+    frame.onload = resolve;
+    document.body.append(frame);
+  });
+}
+
+const report = new Promise(resolve => {
+  addEventListener("message", event => {
+    if (event.data && event.data.namedFrameReport) {
+      resolve(event.data.namedFrameReport);
+    }
+  });
+});
+
+promise_setup(async () => {
+  const sibling = "named-frame-in-cross-site-parent-sibling.html";
+  await addFrame("duplicate-name", otherOrigin, sibling);
+  await addFrame("duplicate-name", askingOrigin, sibling);
+  await addFrame("other-origin-frame", otherOrigin, sibling);
+  await addFrame("sibling-frame", askingOrigin, sibling);
+  await addFrame("named-by-parent", askingOrigin,
+                 "named-frame-in-cross-site-parent-sibling.html?self-named");
+  await addFrame("asking-frame", askingOrigin, "named-frame-in-cross-site-parent-asking.html");
+});
+
+promise_test(async () => {
+  const result = await report;
+  assert_equals(result.parentIsCrossOrigin, "SecurityError", "the parent is cross-origin");
+  assert_equals(result.length, 6, "parent.length");
+  assert_equals(result.otherOriginByIndex, "SecurityError", "parent[2] is cross-origin");
+  assert_equals(result.duplicateByIndex, "sibling marker", "parent[1] is same-origin");
+}, "the frames' parent is a cross-origin window with six children");
+
+promise_test(async () => {
+  const result = await report;
+  assert_equals(result.siblingByName, "sibling marker", "parent['sibling-frame']");
+  assert_equals(result.siblingByNameInFrames, "sibling marker", "parent.frames['sibling-frame']");
+  assert_true(result.siblingByNameIsSiblingByIndex, "the same window as parent[3]");
+}, "a same-origin sibling is found by its name");
+
+promise_test(async () => {
+  const result = await report;
+  assert_true(result.selfByName, "parent['asking-frame'] === window");
+}, "a frame finds itself by its name");
+
+// Other engines do not expose a name that a frame gave itself. This event loop cannot
+// tell such a name from one given by the parent, and the lookup in a same-site parent
+// returns the frame as well.
+promise_test(async () => {
+  const result = await report;
+  assert_equals(result.selfNamedByNewName, "sibling marker", "parent['self-named']");
+  assert_equals(result.selfNamedByOldName, "SecurityError", "parent['named-by-parent']");
+}, "a same-origin sibling is found by a name it gave itself, not by its earlier name");
+
+promise_test(async () => {
+  const result = await report;
+  assert_equals(result.otherOriginByName, "SecurityError", "parent['other-origin-frame']");
+  assert_equals(result.hasOwnOtherOrigin, "SecurityError", "own property");
+}, "a sibling from another origin is not found by its name");
+
+promise_test(async () => {
+  const result = await report;
+  assert_equals(result.duplicateByName, "SecurityError", "parent['duplicate-name']");
+}, "the first child with a name decides, also when it is from another origin");
+
+promise_test(async () => {
+  const result = await report;
+  assert_equals(result.missingName, "SecurityError", "parent['no-such-frame']");
+  assert_equals(result.emptyName, "SecurityError", "parent['']");
+  assert_equals(result.siblingMarkerOnParent, "SecurityError", "parent.marker");
+}, "other names still throw a SecurityError");
+
+promise_test(async () => {
+  const result = await report;
+  assert_equals(result.hasOwnSibling, true, "own property");
+  assert_equals(result.siblingEnumerable, false, "not enumerable");
+  assert_equals(result.keysHaveSibling, false, "not in Object.keys()");
+}, "the property of a named child is an own, non-enumerable property");
+</script>
