@@ -40,6 +40,6 @@ interface SVGSVGElement : SVGGraphicsElement {
   //void forceRedraw();
 };
 
-//SVGSVGElement includes SVGFitToViewBox;
+SVGSVGElement includes SVGFitToViewBox;
 //SVGSVGElement includes SVGZoomAndPan;
 //SVGSVGElement includes WindowEventHandlers;

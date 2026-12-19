@@ -1,0 +1,187 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVGSVGElement.viewBox is an SVGAnimatedRect reflecting the viewBox attribute</title>
+<link rel="help" href="https://svgwg.org/svg2-draft/types.html#InterfaceSVGFitToViewBox">
+<link rel="help" href="https://svgwg.org/svg2-draft/types.html#InterfaceSVGAnimatedRect">
+<link rel="help" href="https://svgwg.org/svg2-draft/coords.html#ViewBoxAttribute">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<svg id="drawing" viewBox="10 20 300 150" width="30" height="15"></svg>
+<svg id="sized" viewBox="0 0 100 50" style="display: block; width: 100px"></svg>
+<script>
+const MEMBERS = ["x", "y", "width", "height"];
+
+function newSvg(viewBox) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  if (viewBox !== undefined) {
+    svg.setAttribute("viewBox", viewBox);
+  }
+  return svg;
+}
+
+function assert_rect(rect, expected, description) {
+  assert_array_equals(MEMBERS.map(member => rect[member]), expected, description);
+}
+
+test(() => {
+  const svg = document.getElementById("drawing");
+  assert_equals(typeof SVGAnimatedRect, "function");
+  assert_true(svg.viewBox instanceof SVGAnimatedRect);
+  assert_equals(svg.viewBox, svg.viewBox, "viewBox is [SameObject]");
+  assert_true(svg.viewBox.baseVal instanceof DOMRect);
+  assert_equals(svg.viewBox.baseVal, svg.viewBox.baseVal, "baseVal is [SameObject]");
+  assert_true(svg.viewBox.animVal instanceof DOMRectReadOnly);
+  assert_false(svg.viewBox.animVal instanceof DOMRect);
+  assert_equals(svg.viewBox.animVal, svg.viewBox.animVal, "animVal is [SameObject]");
+}, "viewBox, baseVal and animVal are the same objects each time");
+
+test(() => {
+  const svg = document.getElementById("drawing");
+  assert_rect(svg.viewBox.baseVal, [10, 20, 300, 150], "baseVal");
+  assert_rect(svg.viewBox.animVal, [10, 20, 300, 150], "animVal");
+  assert_equals(svg.viewBox.baseVal.right, 310);
+  assert_equals(svg.viewBox.animVal.bottom, 170);
+}, "baseVal and animVal have the values of a parsed viewBox attribute");
+
+test(() => {
+  assert_rect(newSvg("1,2,3,4").viewBox.baseVal, [1, 2, 3, 4], "commas");
+  assert_rect(newSvg("1 , 2 ,3, 4").viewBox.baseVal, [1, 2, 3, 4], "commas and white space");
+  assert_rect(newSvg(" 1.5 ,\n-2e1\t.25 +4 ").viewBox.baseVal, [1.5, -20, 0.25, 4], "mixed");
+  assert_rect(newSvg("-1 -2 0 0").viewBox.baseVal, [-1, -2, 0, 0], "zero size");
+  assert_rect(newSvg("0.15 0.1 0.7 1e-7").viewBox.baseVal, [0.15, 0.1, 0.7, 1e-7], "fractions");
+}, "numbers are separated by white space or commas and rounded correctly");
+
+test(() => {
+  assert_rect(newSvg().viewBox.baseVal, [0, 0, 0, 0], "no attribute, baseVal");
+  assert_rect(newSvg().viewBox.animVal, [0, 0, 0, 0], "no attribute, animVal");
+  for (const value of ["", "1 2 3", "1 2 3 4 5", "1 2 -3 4", "1 2 3 -4", "a b c d",
+                       "1 2 3 4px", "inf 0 1 1", "NaN 0 1 1", "1 2 3 1e999",
+                       "1,,2,3,4", ",1 2 3 4", "1 2 3 4,", "1 2 3 4 ,5", ","]) {
+    assert_rect(newSvg(value).viewBox.baseVal, [0, 0, 0, 0], `baseVal of "${value}"`);
+    assert_rect(newSvg(value).viewBox.animVal, [0, 0, 0, 0], `animVal of "${value}"`);
+  }
+}, "a missing or invalid viewBox attribute is reflected as a rectangle of zeros");
+
+test(() => {
+  const svg = newSvg("1 2 3 4");
+  const baseVal = svg.viewBox.baseVal;
+  const animVal = svg.viewBox.animVal;
+  svg.setAttribute("viewBox", "5 6 7 8");
+  assert_rect(baseVal, [5, 6, 7, 8], "baseVal after setAttribute");
+  assert_rect(animVal, [5, 6, 7, 8], "animVal after setAttribute");
+  svg.setAttribute("viewBox", "5 6 -7 8");
+  assert_rect(baseVal, [0, 0, 0, 0], "baseVal after an invalid value");
+  assert_rect(animVal, [0, 0, 0, 0], "animVal after an invalid value");
+  svg.setAttribute("viewBox", "9 10 11 12");
+  svg.removeAttribute("viewBox");
+  assert_rect(baseVal, [0, 0, 0, 0], "baseVal after removeAttribute");
+  assert_rect(animVal, [0, 0, 0, 0], "animVal after removeAttribute");
+  assert_equals(svg.viewBox.baseVal, baseVal, "baseVal is still the same object");
+}, "objects read earlier follow later changes of the attribute");
+
+test(() => {
+  const svg = newSvg("1 2 3 4");
+  const baseVal = svg.viewBox.baseVal;
+  const animVal = svg.viewBox.animVal;
+  baseVal.x = 10;
+  assert_equals(svg.getAttribute("viewBox"), "10 2 3 4");
+  baseVal.y = -20.5;
+  assert_equals(svg.getAttribute("viewBox"), "10 -20.5 3 4");
+  baseVal.width = 0.15;
+  assert_equals(svg.getAttribute("viewBox"), "10 -20.5 0.15 4");
+  baseVal.height = 40;
+  assert_equals(svg.getAttribute("viewBox"), "10 -20.5 0.15 40");
+  assert_rect(baseVal, [10, -20.5, 0.15, 40], "baseVal keeps the values set");
+  assert_rect(animVal, [10, -20.5, 0.15, 40], "animVal follows baseVal");
+}, "setting a member of baseVal reserializes the viewBox attribute");
+
+test(() => {
+  const svg = newSvg("1 2 3 4");
+  const baseVal = svg.viewBox.baseVal;
+  const attribute = svg.getAttributeNode("viewBox");
+  attribute.value = "5 6 7 8";
+  assert_rect(baseVal, [5, 6, 7, 8], "after setting the value of the Attr node");
+  const replacement = document.createAttributeNS(null, "viewBox");
+  replacement.value = "9 10 11 12";
+  svg.setAttributeNode(replacement);
+  assert_rect(baseVal, [9, 10, 11, 12], "after setAttributeNode()");
+  svg.removeAttributeNode(replacement);
+  assert_rect(baseVal, [0, 0, 0, 0], "after removeAttributeNode()");
+}, "objects read earlier follow changes made through Attr nodes");
+
+test(() => {
+  const svg = newSvg("1 2 3 4");
+  const baseVal = svg.viewBox.baseVal;
+  baseVal.x = 1e21;
+  baseVal.y = -1e-7;
+  baseVal.width = 0.1 + 0.2;
+  baseVal.height = Number.MAX_VALUE;
+  assert_rect(baseVal, [1e21, -1e-7, 0.1 + 0.2, Number.MAX_VALUE], "baseVal");
+  assert_rect(svg.viewBox.animVal, [1e21, -1e-7, 0.1 + 0.2, Number.MAX_VALUE], "animVal");
+  const copy = newSvg(svg.getAttribute("viewBox"));
+  assert_rect(copy.viewBox.baseVal, [1e21, -1e-7, 0.1 + 0.2, Number.MAX_VALUE], "parsed again");
+}, "finite numbers set on baseVal read back unchanged from the attribute");
+
+test(() => {
+  for (const [member, value, expected] of [["width", -3, "1 2 -3 4"],
+                                           ["height", -4, "1 2 3 -4"],
+                                           ["x", NaN, "NaN 2 3 4"],
+                                           ["y", Infinity, "1 inf 3 4"]]) {
+    const svg = newSvg("1 2 3 4");
+    const baseVal = svg.viewBox.baseVal;
+    baseVal[member] = value;
+    assert_equals(svg.getAttribute("viewBox"), expected, `attribute after ${member} = ${value}`);
+    assert_rect(baseVal, [0, 0, 0, 0], `baseVal after ${member} = ${value}`);
+    assert_rect(svg.viewBox.animVal, [0, 0, 0, 0], `animVal after ${member} = ${value}`);
+  }
+}, "a value set on baseVal that makes the attribute invalid leaves a rectangle of zeros");
+
+test(() => {
+  const svg = document.getElementById("sized");
+  assert_equals(svg.getBoundingClientRect().height, 50, "height from the attribute");
+  svg.viewBox.baseVal.height = 200;
+  assert_equals(svg.getAttribute("viewBox"), "0 0 100 200");
+  assert_equals(svg.getBoundingClientRect().height, 200, "height after setting baseVal.height");
+}, "layout uses the aspect ratio of a viewBox set through baseVal");
+
+test(() => {
+  const svg = newSvg();
+  svg.viewBox.baseVal.width = 5;
+  assert_equals(svg.getAttribute("viewBox"), "0 0 5 0");
+
+  const invalid = newSvg("not a rectangle");
+  invalid.viewBox.baseVal.x = 7;
+  assert_equals(invalid.getAttribute("viewBox"), "7 0 0 0");
+}, "setting a member of baseVal starts from zeros without a valid attribute");
+
+test(() => {
+  const svg = newSvg("1 2 3 4");
+  svg.viewBox.animVal.x = 50;
+  assert_equals(svg.viewBox.animVal.x, 1);
+  assert_equals(svg.getAttribute("viewBox"), "1 2 3 4");
+  svg.viewBox.baseVal = new DOMRect(9, 9, 9, 9);
+  assert_rect(svg.viewBox.baseVal, [1, 2, 3, 4], "baseVal has no setter");
+}, "animVal and the baseVal attribute itself are read-only");
+
+test(() => {
+  const svg = newSvg("1 2 3 4");
+  const created = svg.createSVGRect();
+  created.x = 50;
+  const copy = DOMRect.fromRect(svg.viewBox.baseVal);
+  copy.y = 60;
+  const clone = structuredClone(svg.viewBox.baseVal);
+  clone.width = 70;
+  assert_equals(svg.getAttribute("viewBox"), "1 2 3 4");
+  assert_rect(svg.viewBox.baseVal, [1, 2, 3, 4], "baseVal");
+}, "other rectangles do not write to the attribute");
+
+test(() => {
+  const svg = newSvg();
+  svg.setAttributeNS("urn:test", "p:viewBox", "1 2 3 4");
+  assert_rect(svg.viewBox.baseVal, [0, 0, 0, 0], "an attribute in a namespace is not reflected");
+  svg.viewBox.baseVal.x = 5;
+  assert_equals(svg.getAttribute("viewBox"), "5 0 0 0");
+  assert_equals(svg.getAttributeNS("urn:test", "viewBox"), "1 2 3 4");
+  assert_equals(svg.getAttributeNS(null, "viewBox"), "5 0 0 0");
+}, "only the viewBox attribute in no namespace is reflected");
+</script>

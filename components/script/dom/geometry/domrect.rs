@@ -17,19 +17,54 @@ use crate::dom::bindings::codegen::Bindings::DOMRectReadOnlyBinding::{
     DOMRectInit, DOMRectReadOnlyMethods,
 };
 use crate::dom::bindings::error::Fallible;
-use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::domrectreadonly::{DOMRectReadOnly, create_a_domrectreadonly_from_the_dictionary};
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::svg::svganimatedrect::SVGAnimatedRect;
 
 #[dom_struct]
 pub(crate) struct DOMRect {
     rect: DOMRectReadOnly,
+    /// The `SVGAnimatedRect` whose `baseVal` this rectangle is, if any. Its
+    /// `viewBox` attribute follows changes to this rectangle.
+    reflected_view_box: Option<Dom<SVGAnimatedRect>>,
 }
 
 impl DOMRect {
     fn new_inherited(x: f64, y: f64, width: f64, height: f64) -> DOMRect {
         DOMRect {
             rect: DOMRectReadOnly::new_inherited(x, y, width, height),
+            reflected_view_box: None,
+        }
+    }
+
+    /// The `baseVal` object of `view_box`.
+    #[cfg_attr(crown, expect(crown::unrooted_must_root))]
+    pub(crate) fn new_reflecting_view_box(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        view_box: &SVGAnimatedRect,
+        [x, y, width, height]: [f64; 4],
+    ) -> DomRoot<DOMRect> {
+        let rect = DOMRect {
+            rect: DOMRectReadOnly::new_inherited(x, y, width, height),
+            reflected_view_box: Some(Dom::from_ref(view_box)),
+        };
+        reflect_dom_object(cx, Box::new(rect), global)
+    }
+
+    /// Set the rectangle without telling the object it reflects, which is
+    /// where the new values come from.
+    pub(crate) fn set_rect(&self, x: f64, y: f64, width: f64, height: f64) {
+        self.rect.set_x(x);
+        self.rect.set_y(y);
+        self.rect.set_width(width);
+        self.rect.set_height(height);
+    }
+
+    fn reserialize_reflected_view_box(&self, cx: &mut JSContext) {
+        if let Some(view_box) = &self.reflected_view_box {
+            view_box.reserialize(cx, self);
         }
     }
 
@@ -83,7 +118,11 @@ impl DOMRectMethods<crate::DomTypeHolder> for DOMRect {
     fn FromRect(cx: &mut JSContext, global: &GlobalScope, other: &DOMRectInit) -> DomRoot<DOMRect> {
         let rect = create_a_domrectreadonly_from_the_dictionary(other);
 
-        reflect_dom_object(cx, Box::new(Self { rect }), global)
+        let rect = Self {
+            rect,
+            reflected_view_box: None,
+        };
+        reflect_dom_object(cx, Box::new(rect), global)
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-x>
@@ -92,8 +131,9 @@ impl DOMRectMethods<crate::DomTypeHolder> for DOMRect {
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-x>
-    fn SetX(&self, value: f64) {
+    fn SetX(&self, cx: &mut JSContext, value: f64) {
         self.rect.set_x(value);
+        self.reserialize_reflected_view_box(cx);
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-y>
@@ -102,8 +142,9 @@ impl DOMRectMethods<crate::DomTypeHolder> for DOMRect {
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-y>
-    fn SetY(&self, value: f64) {
+    fn SetY(&self, cx: &mut JSContext, value: f64) {
         self.rect.set_y(value);
+        self.reserialize_reflected_view_box(cx);
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-width>
@@ -112,8 +153,9 @@ impl DOMRectMethods<crate::DomTypeHolder> for DOMRect {
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-width>
-    fn SetWidth(&self, value: f64) {
+    fn SetWidth(&self, cx: &mut JSContext, value: f64) {
         self.rect.set_width(value);
+        self.reserialize_reflected_view_box(cx);
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-height>
@@ -122,8 +164,9 @@ impl DOMRectMethods<crate::DomTypeHolder> for DOMRect {
     }
 
     /// <https://drafts.csswg.org/geometry/#dom-domrect-height>
-    fn SetHeight(&self, value: f64) {
+    fn SetHeight(&self, cx: &mut JSContext, value: f64) {
         self.rect.set_height(value);
+        self.reserialize_reflected_view_box(cx);
     }
 }
 
