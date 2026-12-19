@@ -2063,20 +2063,76 @@ impl WindowOrDissimilarOriginWindow {
         cx: &mut CurrentRealm,
         id: HandleId,
     ) -> Option<DomRoot<WindowProxy>> {
-        // TODO: We cannot yet enumerate cross-origin child navigable target names.
-        let Self::Window(window) = &self else {
-            return None;
-        };
-
         let name = jsid_to_string(cx, id)?;
         if name.is_empty() {
             return None;
         }
+
+        let Self::Window(window) = &self else {
+            return self.named_child_navigable_of_dissimilar_origin_window(cx, &name);
+        };
+
         window
             .Document()
             .iframes()
             .iter()
             .filter_map(|iframe| iframe.GetContentWindow())
             .find(|window_proxy| window_proxy.get_name() == name)
+    }
+
+    /// The child navigable with the given target name of a window whose document is in
+    /// another event loop.
+    ///
+    /// TODO: This event loop does not know the target names of that document's child
+    /// navigables, nor their documents' origins, so the property set above cannot be
+    /// computed here. This only returns a child whose document is in this event loop and
+    /// is same origin-domain with the script that asks, if it is the first child with that
+    /// name that this event loop knows.
+    ///
+    /// That goes beyond the property set, which leaves out children that are not same
+    /// origin with the window: other engines also return such a child under the name that
+    /// the window's document gave it with its container's `name` attribute, and frames
+    /// from one origin in a cross-origin page find each other this way. Unlike them, this
+    /// also returns a child under a name that it gave itself, as the lookup in a window of
+    /// this event loop does, and it does not learn of a later change to the `name`
+    /// attribute of a container in another event loop. The script gets no window that the
+    /// array index properties do not give it, and those of its own origin let it read
+    /// their names.
+    ///
+    /// As in other engines, the first child with the name decides: when an earlier child
+    /// from another origin has the name too, the lookup fails, which tells the script
+    /// that such a child exists.
+    fn named_child_navigable_of_dissimilar_origin_window(
+        &self,
+        cx: &mut CurrentRealm,
+        name: &DOMString,
+    ) -> Option<DomRoot<WindowProxy>> {
+        let global = GlobalScope::from_current_realm(cx);
+        let is_same_origin = |window_proxy: &WindowProxy| {
+            window_proxy
+                .document()
+                .is_some_and(|document| document.origin().same_origin_domain(&global.origin()))
+        };
+
+        // Most names are not the name of a child that could be returned. Finding that out
+        // must not depend on the names of children from other origins: how long a lookup
+        // takes would tell the script about names that it cannot read.
+        let has_candidate = ScriptThread::window_proxies()
+            .child_window_proxies(&self.window_proxy())
+            .iter()
+            .any(|child| child.get_name() == *name && is_same_origin(child));
+        if !has_candidate {
+            return None;
+        }
+
+        // The first child with the name decides, which needs the children in tree order.
+        // For the same reason as above, ask for all of them before looking at their names.
+        let children: Vec<DomRoot<WindowProxy>> = (0..self.iframe_count())
+            .filter_map(|index| self.window_proxy_for_child_navigable_at_index(index))
+            .collect();
+        children
+            .into_iter()
+            .find(|child| child.get_name() == *name)
+            .filter(|child| is_same_origin(child))
     }
 }
