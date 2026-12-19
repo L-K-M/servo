@@ -56,7 +56,8 @@ test(() => {
   assert_rect(newSvg().viewBox.animVal, [0, 0, 0, 0], "no attribute, animVal");
   for (const value of ["", "1 2 3", "1 2 3 4 5", "1 2 -3 4", "1 2 3 -4", "a b c d",
                        "1 2 3 4px", "inf 0 1 1", "NaN 0 1 1", "1 2 3 1e999",
-                       "1,,2,3,4", ",1 2 3 4", "1 2 3 4,", "1 2 3 4 ,5", ","]) {
+                       "1,,2,3,4", ",1 2 3 4", "1 2 3 4,", "1 2 3 4 ,5", ",",
+                       "1. 2 3 4", "1 2 3 4.e1", "1 2 . 4"]) {
     assert_rect(newSvg(value).viewBox.baseVal, [0, 0, 0, 0], `baseVal of "${value}"`);
     assert_rect(newSvg(value).viewBox.animVal, [0, 0, 0, 0], `animVal of "${value}"`);
   }
@@ -122,6 +123,8 @@ test(() => {
   assert_rect(copy.viewBox.baseVal, [1e21, -1e-7, 0.1 + 0.2, Number.MAX_VALUE], "parsed again");
 }, "finite numbers set on baseVal read back unchanged from the attribute");
 
+// baseVal is a DOMRect, whose members are unrestricted doubles, so NaN and the
+// infinities can be set. (An engine with a separate SVGRect interface throws.)
 test(() => {
   for (const [member, value, expected] of [["width", -3, "1 2 -3 4"],
                                            ["height", -4, "1 2 3 -4"],
@@ -154,6 +157,8 @@ test(() => {
   assert_equals(invalid.getAttribute("viewBox"), "7 0 0 0");
 }, "setting a member of baseVal starts from zeros without a valid attribute");
 
+// animVal is a DOMRectReadOnly, which has no setters: in this non-strict script
+// an assignment does nothing. (An engine with a separate SVGRect interface throws.)
 test(() => {
   const svg = newSvg("1 2 3 4");
   svg.viewBox.animVal.x = 50;

@@ -154,6 +154,13 @@ fn parse_number(number: &str) -> Option<f64> {
     {
         return None;
     }
+    // It also takes "1." for one, where the grammar wants a digit after the point.
+    let bytes = number.as_bytes();
+    if (0..bytes.len())
+        .any(|index| bytes[index] == b'.' && !bytes.get(index + 1).is_some_and(u8::is_ascii_digit))
+    {
+        return None;
+    }
     number
         .parse()
         .ok()
